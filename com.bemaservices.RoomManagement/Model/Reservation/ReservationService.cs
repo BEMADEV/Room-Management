@@ -405,7 +405,8 @@ namespace com.bemaservices.RoomManagement.Model
 
         /// <summary>
         /// Gets the locations the reservation can't use because an overlapping existing reservation has booked them, or one of
-        /// their ancestors or descendants.
+        /// their ancestors or descendants. With <paramref name="filterByLocations" /> off, every booked location counts, which
+        /// is how the location picker marks the locations that are taken at the reservation's times.
         /// </summary>
         /// <param name="newReservation">The new reservation.</param>
         /// <param name="filterByLocations">if set to <c>true</c>, only existing reservations sharing a location (or one of that location's ancestors or descendants) with the new reservation count.</param>
@@ -414,13 +415,11 @@ namespace com.bemaservices.RoomManagement.Model
         /// <returns>The reserved location identifiers.</returns>
         public List<int> GetReservedLocationIds( Reservation newReservation, bool filterByLocations = true, bool arePotentialConflictsReturned = false, bool areAncestorsReturned = true )
         {
-            // The location picker's options still use the per-query checks until they move to the checker
-            if ( !filterByLocations || !areAncestorsReturned )
-            {
-                return LegacyGetReservedLocationIds( newReservation, filterByLocations, arePotentialConflictsReturned, areAncestorsReturned );
-            }
+            var conflictChecker = filterByLocations
+                ? new ReservationConflictChecker( this, new List<Reservation> { newReservation }, arePotentialConflictsReturned )
+                : ReservationConflictChecker.ForEveryLocation( this, newReservation, arePotentialConflictsReturned );
 
-            return CheckReservation( newReservation, arePotentialConflictsReturned ).GetReservedLocationIds().ToList();
+            return conflictChecker.Check( newReservation ).GetReservedLocationIds( areAncestorsReturned ).ToList();
         }
 
         /// <summary>
@@ -455,13 +454,15 @@ namespace com.bemaservices.RoomManagement.Model
         #region Resource Conflict Methods
 
         /// <summary>
-        /// Gets the  location ids for any existing non-denied reservations that have the a location as the ones in the given newReservation object.
+        /// Gets each resource's total quantity and how many are already booked (and requested) at the new reservation's times,
+        /// for the resource picker. The existing reservations for every listed resource are loaded once per approval state set
+        /// instead of once per resource.
         /// </summary>
         /// <param name="newReservation">The new reservation.</param>
-        /// <param name="filterByLocations">if set to <c>true</c> [filter by locations].</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
-        /// <param name="areAncestorsReturned">if set to <c>true</c> [are ancestors returned].</param>
-        /// <returns>List&lt;System.Int32&gt;.</returns>
+        /// <param name="includeAllCampuses">if set to <c>false</c>, only resources at <paramref name="campusId" /> or with no campus are listed.</param>
+        /// <param name="campusId">The campus identifier.</param>
+        /// <param name="locationIds">If any, only resources at one of these locations or with no location are listed.</param>
+        /// <returns>The resources' availabilities.</returns>
         public List<ResourceAvailability> GetResourceAvailabilities( Reservation newReservation,
                 bool includeAllCampuses = true,
                 int campusId = 0,
@@ -486,6 +487,13 @@ namespace com.bemaservices.RoomManagement.Model
                 }
 
                 var resourceList = resourceQry.ToList();
+                var resourceIds = resourceList.Select( r => r.Id ).ToList();
+                var reservations = new List<Reservation> { newReservation };
+
+                // One check against booked reservations and one against requested ones covers every resource
+                var reservedCheck = new ReservationConflictChecker( this, reservations, false, null, resourceIds ).Check( newReservation );
+                var conflictedCheck = new ReservationConflictChecker( this, reservations, true, null, resourceIds ).Check( newReservation );
+
                 foreach ( var resource in resourceList )
                 {
                     var resourceAvailability = new ResourceAvailability();
@@ -493,8 +501,8 @@ namespace com.bemaservices.RoomManagement.Model
                     resourceAvailability.ResourceName = resource.Name;
                     resourceAvailability.CategoryId = resource.CategoryId;
                     resourceAvailability.TotalQuantity = resource.Quantity;
-                    resourceAvailability.ReservedQuantity = GetBookedResourceQuantity( resource, newReservation, false );
-                    resourceAvailability.ConflictedQuantity = GetBookedResourceQuantity( resource, newReservation, true );
+                    resourceAvailability.ReservedQuantity = reservedCheck.GetBookedResourceQuantity( resource.Id );
+                    resourceAvailability.ConflictedQuantity = conflictedCheck.GetBookedResourceQuantity( resource.Id );
                     availabilityList.Add( resourceAvailability );
                 }
             }

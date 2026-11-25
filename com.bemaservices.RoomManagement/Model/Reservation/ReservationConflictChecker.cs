@@ -30,7 +30,8 @@ namespace com.bemaservices.RoomManagement.Model
     /// ancestors and descendants are looked up once, and each reservation's occurrences are worked out once and reused for all
     /// of its location and resource checks. Call <see cref="Check" /> for each reservation, then ask the result what it needs.
     /// Locations and resources that aren't on the reservations yet, like one being added in the reservation editor, can be
-    /// checked too if they're passed to the constructor.
+    /// checked too if they're passed to the constructor, and <see cref="ForEveryLocation" /> checks against every booked
+    /// location, as the location picker needs.
     /// </summary>
     internal class ReservationConflictChecker
     {
@@ -40,6 +41,7 @@ namespace com.bemaservices.RoomManagement.Model
         private readonly LocationFamilyCache _locationFamilies;
         private readonly HashSet<int> _extraLocationFamilyIds;
         private readonly HashSet<int> _extraResourceIds;
+        private readonly bool _isEveryLocationChecked;
         private readonly List<Reservation> _candidateReservations;
 
         #endregion
@@ -56,12 +58,42 @@ namespace com.bemaservices.RoomManagement.Model
         /// <param name="extraLocationIds">Locations that will be checked but aren't on the reservations, or <c>null</c>.</param>
         /// <param name="extraResourceIds">Resources that will be checked but aren't on the reservations, or <c>null</c>.</param>
         public ReservationConflictChecker( ReservationService reservationService, List<Reservation> reservations, bool arePotentialConflictsReturned, IEnumerable<int> extraLocationIds = null, IEnumerable<int> extraResourceIds = null )
+            : this( reservationService, reservations, arePotentialConflictsReturned, extraLocationIds, extraResourceIds, false )
+        {
+        }
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="ReservationConflictChecker" /> class and loads the existing reservations
+        /// that could conflict with any of the given reservations, or every existing reservation in their windows.
+        /// </summary>
+        /// <param name="reservationService">The reservation service used to load the existing reservations.</param>
+        /// <param name="reservations">The reservations that will be checked.</param>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <param name="extraLocationIds">Locations that will be checked but aren't on the reservations, or <c>null</c>.</param>
+        /// <param name="extraResourceIds">Resources that will be checked but aren't on the reservations, or <c>null</c>.</param>
+        /// <param name="isEveryLocationChecked">if set to <c>true</c>, every existing reservation counts, not just those sharing a location or resource.</param>
+        private ReservationConflictChecker( ReservationService reservationService, List<Reservation> reservations, bool arePotentialConflictsReturned, IEnumerable<int> extraLocationIds, IEnumerable<int> extraResourceIds, bool isEveryLocationChecked )
         {
             _now = RockDateTime.Now;
+            _isEveryLocationChecked = isEveryLocationChecked;
             _locationFamilies = new LocationFamilyCache( new LocationService( ( RockContext ) reservationService.Context ) );
             _extraLocationFamilyIds = new HashSet<int>( ( extraLocationIds ?? Enumerable.Empty<int>() ).SelectMany( locationId => _locationFamilies.GetFamilyIds( locationId ) ) );
             _extraResourceIds = new HashSet<int>( extraResourceIds ?? Enumerable.Empty<int>() );
             _candidateReservations = GetCandidateReservations( reservationService, reservations, arePotentialConflictsReturned );
+        }
+
+        /// <summary>
+        /// Creates a checker whose reserved-location check counts every location booked by an overlapping existing reservation,
+        /// not just locations related to the reservation's own. The location picker uses this to mark every location that's
+        /// taken at the reservation's times.
+        /// </summary>
+        /// <param name="reservationService">The reservation service used to load the existing reservations.</param>
+        /// <param name="reservation">The reservation that will be checked.</param>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <returns>The conflict checker.</returns>
+        public static ReservationConflictChecker ForEveryLocation( ReservationService reservationService, Reservation reservation, bool arePotentialConflictsReturned )
+        {
+            return new ReservationConflictChecker( reservationService, new List<Reservation> { reservation }, arePotentialConflictsReturned, null, null, true );
         }
 
         #endregion
@@ -104,7 +136,7 @@ namespace com.bemaservices.RoomManagement.Model
                 .Union( _extraResourceIds )
                 .ToList();
 
-            if ( !locationIds.Any() && !resourceIds.Any() )
+            if ( !_isEveryLocationChecked && !locationIds.Any() && !resourceIds.Any() )
             {
                 return new List<Reservation>();
             }
@@ -117,12 +149,18 @@ namespace com.bemaservices.RoomManagement.Model
             var latestEnd = windows.Max( w => w.End );
 
             // Not tracked, so callers that save their context afterward (like the workflow actions) don't also carry every candidate
-            return reservationService.Queryable( "Schedule,ReservationLocations.Location,ReservationResources.Resource,ReservationResources.ReservationLocation,ReservationDoorLockSchedules" )
+            var qry = reservationService.Queryable( "Schedule,ReservationLocations.Location,ReservationResources.Resource,ReservationResources.ReservationLocation,ReservationDoorLockSchedules" )
                 .AsNoTracking()
-                .ValidExistingReservations( null, arePotentialConflictsReturned )
-                .Where( r =>
+                .ValidExistingReservations( null, arePotentialConflictsReturned );
+
+            if ( !_isEveryLocationChecked )
+            {
+                qry = qry.Where( r =>
                     r.ReservationLocations.Any( rl => locationIds.Contains( rl.LocationId ) ) ||
-                    r.ReservationResources.Any( rr => resourceIds.Contains( rr.ResourceId ) ) )
+                    r.ReservationResources.Any( rr => resourceIds.Contains( rr.ResourceId ) ) );
+            }
+
+            return qry
                 .Where( r => r.FirstOccurrenceStartDateTime == null || r.FirstOccurrenceStartDateTime <= latestEnd )
                 .Where( r => r.LastOccurrenceEndDateTime == null || r.LastOccurrenceEndDateTime >= earliestStart )
                 .OrderBy( r => r.Id )
@@ -148,7 +186,6 @@ namespace com.bemaservices.RoomManagement.Model
             private List<ReservationSummary> _existingSummaries;
             private List<ReservationSummary> _bookedNewSummaries;
             private List<ReservationSummary> _bookedExistingSummaries;
-            private HashSet<int> _reservedLocationIds;
 
             /// <summary>
             /// Initializes a new instance of the <see cref="ReservationCheck" /> class.
@@ -167,6 +204,7 @@ namespace com.bemaservices.RoomManagement.Model
                 _relatedReservations = checker._candidateReservations
                     .Where( r => r.Id != reservation.Id )
                     .Where( r =>
+                        checker._isEveryLocationChecked ||
                         r.ReservationLocations.Any( rl => checkedLocationIds.Contains( rl.LocationId ) ) ||
                         r.ReservationResources.Any( rr => _checkedResourceIds.Contains( rr.ResourceId ) ) )
                     .ToList();
@@ -198,26 +236,34 @@ namespace com.bemaservices.RoomManagement.Model
 
             /// <summary>
             /// Gets the locations the reservation can't use: every non-denied location booked by an overlapping existing reservation
-            /// that shares a related location, plus those locations' descendants and ancestors.
+            /// that shares a related location (or any existing reservation, for <see cref="ForEveryLocation" />), plus those
+            /// locations' descendants and, optionally, their ancestors.
             /// </summary>
+            /// <param name="areAncestorsReturned">if set to <c>true</c>, the booked locations' ancestors are included too.</param>
             /// <returns>The reserved location identifiers.</returns>
-            public HashSet<int> GetReservedLocationIds()
+            public HashSet<int> GetReservedLocationIds( bool areAncestorsReturned = true )
             {
-                if ( _reservedLocationIds == null )
-                {
-                    var reservedLocationIds = ExistingSummaries
-                        .Where( s => s.ReservationLocations.Any( rl => _relatedLocationIds.Contains( rl.LocationId ) ) )
-                        .ToList()
-                        .WhereConflictsExist( NewSummaries )
-                        .SelectMany( s => s.ReservationLocations
-                            .Where( rl => rl.ApprovalState != ReservationLocationApprovalState.Denied )
-                            .Select( rl => rl.LocationId ) )
-                        .Distinct();
+                var bookedLocationIds = ExistingSummaries
+                    .Where( s => _checker._isEveryLocationChecked || s.ReservationLocations.Any( rl => _relatedLocationIds.Contains( rl.LocationId ) ) )
+                    .ToList()
+                    .WhereConflictsExist( NewSummaries )
+                    .SelectMany( s => s.ReservationLocations
+                        .Where( rl => rl.ApprovalState != ReservationLocationApprovalState.Denied )
+                        .Select( rl => rl.LocationId ) )
+                    .Distinct()
+                    .ToList();
 
-                    _reservedLocationIds = new HashSet<int>( reservedLocationIds.SelectMany( locationId => _checker._locationFamilies.GetFamilyIds( locationId ) ) );
+                var reservedLocationIds = new HashSet<int>( bookedLocationIds );
+                foreach ( var locationId in bookedLocationIds )
+                {
+                    reservedLocationIds.UnionWith( _checker._locationFamilies.GetDescendantIds( locationId ) );
+                    if ( areAncestorsReturned )
+                    {
+                        reservedLocationIds.UnionWith( _checker._locationFamilies.GetAncestorIds( locationId ) );
+                    }
                 }
 
-                return _reservedLocationIds;
+                return reservedLocationIds;
             }
 
             /// <summary>
@@ -398,13 +444,13 @@ namespace com.bemaservices.RoomManagement.Model
         }
 
         /// <summary>
-        /// Caches each location's family (itself, its descendants and its ancestors) for one conflict check, since each
-        /// lookup is a separate recursive query.
+        /// Caches each location's descendants and ancestors for one conflict check, since each lookup is a separate recursive query.
         /// </summary>
         internal class LocationFamilyCache
         {
             private readonly LocationService _locationService;
-            private readonly Dictionary<int, List<int>> _familyIdsByLocationId = new Dictionary<int, List<int>>();
+            private readonly Dictionary<int, List<int>> _descendantIdsByLocationId = new Dictionary<int, List<int>>();
+            private readonly Dictionary<int, List<int>> _ancestorIdsByLocationId = new Dictionary<int, List<int>>();
 
             /// <summary>
             /// Initializes a new instance of the <see cref="LocationFamilyCache" /> class.
@@ -422,16 +468,44 @@ namespace com.bemaservices.RoomManagement.Model
             /// <returns>The family's location identifiers.</returns>
             public List<int> GetFamilyIds( int locationId )
             {
-                List<int> familyIds;
-                if ( !_familyIdsByLocationId.TryGetValue( locationId, out familyIds ) )
+                var familyIds = new List<int> { locationId };
+                familyIds.AddRange( GetDescendantIds( locationId ) );
+                familyIds.AddRange( GetAncestorIds( locationId ) );
+                return familyIds;
+            }
+
+            /// <summary>
+            /// Gets the identifiers of the location's descendants.
+            /// </summary>
+            /// <param name="locationId">The location identifier.</param>
+            /// <returns>The descendants' location identifiers.</returns>
+            public List<int> GetDescendantIds( int locationId )
+            {
+                List<int> descendantIds;
+                if ( !_descendantIdsByLocationId.TryGetValue( locationId, out descendantIds ) )
                 {
-                    familyIds = new List<int> { locationId };
-                    familyIds.AddRange( _locationService.GetAllDescendentIds( locationId ) );
-                    familyIds.AddRange( _locationService.GetAllAncestorIds( locationId ) );
-                    _familyIdsByLocationId.Add( locationId, familyIds );
+                    descendantIds = _locationService.GetAllDescendentIds( locationId ).ToList();
+                    _descendantIdsByLocationId.Add( locationId, descendantIds );
                 }
 
-                return familyIds;
+                return descendantIds;
+            }
+
+            /// <summary>
+            /// Gets the identifiers of the location's ancestors.
+            /// </summary>
+            /// <param name="locationId">The location identifier.</param>
+            /// <returns>The ancestors' location identifiers.</returns>
+            public List<int> GetAncestorIds( int locationId )
+            {
+                List<int> ancestorIds;
+                if ( !_ancestorIdsByLocationId.TryGetValue( locationId, out ancestorIds ) )
+                {
+                    ancestorIds = _locationService.GetAllAncestorIds( locationId ).ToList();
+                    _ancestorIdsByLocationId.Add( locationId, ancestorIds );
+                }
+
+                return ancestorIds;
             }
         }
 

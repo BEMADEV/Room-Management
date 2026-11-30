@@ -389,14 +389,25 @@ namespace com.bemaservices.RoomManagement.Model
         /// <param name="reservation">The reservation.</param>
         /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
         /// <param name="extraLocationId">A location to check that isn't on the reservation yet, or <c>null</c>.</param>
-        /// <param name="extraResourceId">A resource to check that isn't on the reservation yet, or <c>null</c>.</param>
         /// <returns>The reservation's conflict checks.</returns>
-        private ReservationConflictChecker.ReservationCheck CheckReservation( Reservation reservation, bool arePotentialConflictsReturned, int? extraLocationId = null, int? extraResourceId = null )
+        private ReservationConflictChecker.ReservationCheck CheckReservation( Reservation reservation, bool arePotentialConflictsReturned, int? extraLocationId = null )
         {
             var extraLocationIds = extraLocationId.HasValue ? new List<int> { extraLocationId.Value } : null;
-            var extraResourceIds = extraResourceId.HasValue ? new List<int> { extraResourceId.Value } : null;
-            var conflictChecker = new ReservationConflictChecker( this, new List<Reservation> { reservation }, arePotentialConflictsReturned, extraLocationIds, extraResourceIds );
+            var conflictChecker = new ReservationConflictChecker( this, new List<Reservation> { reservation }, arePotentialConflictsReturned, extraLocationIds );
             return conflictChecker.Check( reservation );
+        }
+
+        /// <summary>
+        /// Starts the conflict checks for one resource on one reservation, loading only the existing reservations that book
+        /// that resource. Only the resource checks can be asked of the result.
+        /// </summary>
+        /// <param name="reservation">The reservation.</param>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <param name="resourceId">The resource to check; it doesn't have to be on the reservation.</param>
+        /// <returns>The reservation's resource checks.</returns>
+        private ReservationConflictChecker.ReservationCheck CheckReservationResource( Reservation reservation, bool arePotentialConflictsReturned, int resourceId )
+        {
+            return ReservationConflictChecker.ForResource( this, reservation, arePotentialConflictsReturned, resourceId ).Check( reservation );
         }
 
         #endregion
@@ -525,7 +536,7 @@ namespace com.bemaservices.RoomManagement.Model
                 return null;
             }
 
-            return CheckReservation( reservation, arePotentialConflictsReturned, extraResourceId: resource.Id ).GetAvailableResourceQuantity( resource );
+            return CheckReservationResource( reservation, arePotentialConflictsReturned, resource.Id ).GetAvailableResourceQuantity( resource );
         }
 
         /// <summary>
@@ -538,7 +549,7 @@ namespace com.bemaservices.RoomManagement.Model
         /// <returns>The peak booked quantity, or 0 if the reservation has no occurrences in the window.</returns>
         public int? GetBookedResourceQuantity( Resource resource, Reservation reservation, bool arePotentialConflictsReturned = false )
         {
-            return CheckReservation( reservation, arePotentialConflictsReturned, extraResourceId: resource.Id ).GetBookedResourceQuantity( resource.Id );
+            return CheckReservationResource( reservation, arePotentialConflictsReturned, resource.Id ).GetBookedResourceQuantity( resource.Id );
         }
 
         /// <summary>
@@ -551,7 +562,7 @@ namespace com.bemaservices.RoomManagement.Model
         /// <returns>The distinct resource conflicts.</returns>
         public List<ReservationConflict> GetConflictsForResourceId( int resourceId, Reservation newReservation, bool arePotentialConflictsReturned = false )
         {
-            return CheckReservation( newReservation, arePotentialConflictsReturned, extraResourceId: resourceId ).GetResourceConflicts( resourceId );
+            return CheckReservationResource( newReservation, arePotentialConflictsReturned, resourceId ).GetResourceConflicts( resourceId );
         }
 
         /// <summary>

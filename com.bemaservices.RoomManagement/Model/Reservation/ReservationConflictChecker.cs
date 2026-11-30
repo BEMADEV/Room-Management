@@ -30,8 +30,8 @@ namespace com.bemaservices.RoomManagement.Model
     /// ancestors and descendants are looked up once, and each reservation's occurrences are worked out once and reused for all
     /// of its location and resource checks. Call <see cref="Check" /> for each reservation, then ask the result what it needs.
     /// Locations and resources that aren't on the reservations yet, like one being added in the reservation editor, can be
-    /// checked too if they're passed to the constructor, and <see cref="ForEveryLocation" /> checks against every booked
-    /// location, as the location picker needs.
+    /// checked too if they're passed to the constructor, <see cref="ForEveryLocation" /> checks against every booked
+    /// location, as the location picker needs, and <see cref="ForResource" /> loads only what one resource check needs.
     /// </summary>
     internal class ReservationConflictChecker
     {
@@ -41,8 +41,34 @@ namespace com.bemaservices.RoomManagement.Model
         private readonly LocationFamilyCache _locationFamilies;
         private readonly HashSet<int> _extraLocationFamilyIds;
         private readonly HashSet<int> _extraResourceIds;
-        private readonly bool _isEveryLocationChecked;
+        private readonly CandidateScope _candidateScope;
         private readonly List<Reservation> _candidateReservations;
+
+        #endregion
+
+        #region Enums
+
+        /// <summary>
+        /// Which existing reservations the checker loads.
+        /// </summary>
+        private enum CandidateScope
+        {
+            /// <summary>
+            /// Those sharing a location (or one of its ancestors or descendants) or a resource with a checked reservation,
+            /// or one of the extra locations and resources.
+            /// </summary>
+            RelatedLocationsAndResources,
+
+            /// <summary>
+            /// Every existing reservation, for the location picker.
+            /// </summary>
+            EveryLocation,
+
+            /// <summary>
+            /// Only those booking one of the extra resources. The location checks aren't available.
+            /// </summary>
+            ExtraResourcesOnly
+        }
 
         #endregion
 
@@ -58,24 +84,24 @@ namespace com.bemaservices.RoomManagement.Model
         /// <param name="extraLocationIds">Locations that will be checked but aren't on the reservations, or <c>null</c>.</param>
         /// <param name="extraResourceIds">Resources that will be checked but aren't on the reservations, or <c>null</c>.</param>
         public ReservationConflictChecker( ReservationService reservationService, List<Reservation> reservations, bool arePotentialConflictsReturned, IEnumerable<int> extraLocationIds = null, IEnumerable<int> extraResourceIds = null )
-            : this( reservationService, reservations, arePotentialConflictsReturned, extraLocationIds, extraResourceIds, false )
+            : this( reservationService, reservations, arePotentialConflictsReturned, extraLocationIds, extraResourceIds, CandidateScope.RelatedLocationsAndResources )
         {
         }
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ReservationConflictChecker" /> class and loads the existing reservations
-        /// that could conflict with any of the given reservations, or every existing reservation in their windows.
+        /// in the given scope that could conflict with any of the given reservations.
         /// </summary>
         /// <param name="reservationService">The reservation service used to load the existing reservations.</param>
         /// <param name="reservations">The reservations that will be checked.</param>
         /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
         /// <param name="extraLocationIds">Locations that will be checked but aren't on the reservations, or <c>null</c>.</param>
         /// <param name="extraResourceIds">Resources that will be checked but aren't on the reservations, or <c>null</c>.</param>
-        /// <param name="isEveryLocationChecked">if set to <c>true</c>, every existing reservation counts, not just those sharing a location or resource.</param>
-        private ReservationConflictChecker( ReservationService reservationService, List<Reservation> reservations, bool arePotentialConflictsReturned, IEnumerable<int> extraLocationIds, IEnumerable<int> extraResourceIds, bool isEveryLocationChecked )
+        /// <param name="candidateScope">Which existing reservations to load.</param>
+        private ReservationConflictChecker( ReservationService reservationService, List<Reservation> reservations, bool arePotentialConflictsReturned, IEnumerable<int> extraLocationIds, IEnumerable<int> extraResourceIds, CandidateScope candidateScope )
         {
             _now = RockDateTime.Now;
-            _isEveryLocationChecked = isEveryLocationChecked;
+            _candidateScope = candidateScope;
             _locationFamilies = new LocationFamilyCache( new LocationService( ( RockContext ) reservationService.Context ) );
             _extraLocationFamilyIds = new HashSet<int>( ( extraLocationIds ?? Enumerable.Empty<int>() ).SelectMany( locationId => _locationFamilies.GetFamilyIds( locationId ) ) );
             _extraResourceIds = new HashSet<int>( extraResourceIds ?? Enumerable.Empty<int>() );
@@ -93,7 +119,23 @@ namespace com.bemaservices.RoomManagement.Model
         /// <returns>The conflict checker.</returns>
         public static ReservationConflictChecker ForEveryLocation( ReservationService reservationService, Reservation reservation, bool arePotentialConflictsReturned )
         {
-            return new ReservationConflictChecker( reservationService, new List<Reservation> { reservation }, arePotentialConflictsReturned, null, null, true );
+            return new ReservationConflictChecker( reservationService, new List<Reservation> { reservation }, arePotentialConflictsReturned, null, null, CandidateScope.EveryLocation );
+        }
+
+        /// <summary>
+        /// Creates a checker for one resource's checks only: it loads just the existing reservations that book the resource
+        /// and skips the location lookups, which a resource check never uses. Its results for that resource match a full
+        /// checker's, since every resource check already ignores reservations without the resource. The location checks
+        /// throw, since this checker doesn't load what they need.
+        /// </summary>
+        /// <param name="reservationService">The reservation service used to load the existing reservations.</param>
+        /// <param name="reservation">The reservation that will be checked.</param>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <param name="resourceId">The resource that will be checked; it doesn't have to be on the reservation.</param>
+        /// <returns>The conflict checker.</returns>
+        public static ReservationConflictChecker ForResource( ReservationService reservationService, Reservation reservation, bool arePotentialConflictsReturned, int resourceId )
+        {
+            return new ReservationConflictChecker( reservationService, new List<Reservation> { reservation }, arePotentialConflictsReturned, null, new[] { resourceId }, CandidateScope.ExtraResourcesOnly );
         }
 
         #endregion
@@ -124,19 +166,26 @@ namespace com.bemaservices.RoomManagement.Model
         /// <returns>The candidate reservations, ordered by identifier, with their schedules, locations and resources loaded.</returns>
         private List<Reservation> GetCandidateReservations( ReservationService reservationService, List<Reservation> reservations, bool arePotentialConflictsReturned )
         {
-            var locationIds = reservations
-                .SelectMany( r => r.ReservationLocations.Select( rl => rl.LocationId ) )
-                .Distinct()
-                .SelectMany( locationId => _locationFamilies.GetFamilyIds( locationId ) )
-                .Union( _extraLocationFamilyIds )
-                .ToList();
+            // A resource-only checker needs neither the reservations' locations nor their other resources
+            var isResourceOnly = _candidateScope == CandidateScope.ExtraResourcesOnly;
 
-            var resourceIds = reservations
-                .SelectMany( r => r.ReservationResources.Select( rr => rr.ResourceId ) )
-                .Union( _extraResourceIds )
-                .ToList();
+            var locationIds = isResourceOnly
+                ? new List<int>()
+                : reservations
+                    .SelectMany( r => r.ReservationLocations.Select( rl => rl.LocationId ) )
+                    .Distinct()
+                    .SelectMany( locationId => _locationFamilies.GetFamilyIds( locationId ) )
+                    .Union( _extraLocationFamilyIds )
+                    .ToList();
 
-            if ( !_isEveryLocationChecked && !locationIds.Any() && !resourceIds.Any() )
+            var resourceIds = isResourceOnly
+                ? _extraResourceIds.ToList()
+                : reservations
+                    .SelectMany( r => r.ReservationResources.Select( rr => rr.ResourceId ) )
+                    .Union( _extraResourceIds )
+                    .ToList();
+
+            if ( _candidateScope != CandidateScope.EveryLocation && !locationIds.Any() && !resourceIds.Any() )
             {
                 return new List<Reservation>();
             }
@@ -153,7 +202,7 @@ namespace com.bemaservices.RoomManagement.Model
                 .AsNoTracking()
                 .ValidExistingReservations( null, arePotentialConflictsReturned );
 
-            if ( !_isEveryLocationChecked )
+            if ( _candidateScope != CandidateScope.EveryLocation )
             {
                 qry = qry.Where( r =>
                     r.ReservationLocations.Any( rl => locationIds.Contains( rl.LocationId ) ) ||
@@ -197,14 +246,24 @@ namespace com.bemaservices.RoomManagement.Model
                 _checker = checker;
                 _reservation = reservation;
 
+                // A resource-only checker skips the location lookups and checks just its extra resources
+                if ( checker._candidateScope == CandidateScope.ExtraResourcesOnly )
+                {
+                    _relatedLocationIds = new HashSet<int>();
+                    _checkedResourceIds = new HashSet<int>( checker._extraResourceIds );
+                }
+                else
+                {
+                    _relatedLocationIds = new HashSet<int>( reservation.ReservationLocations.SelectMany( rl => checker._locationFamilies.GetFamilyIds( rl.LocationId ) ) );
+                    _checkedResourceIds = new HashSet<int>( reservation.ReservationResources.Select( rr => rr.ResourceId ).Union( checker._extraResourceIds ) );
+                }
+
                 // Narrow the candidates to those sharing a location or resource being checked; a reservation never conflicts with itself
-                _relatedLocationIds = new HashSet<int>( reservation.ReservationLocations.SelectMany( rl => checker._locationFamilies.GetFamilyIds( rl.LocationId ) ) );
-                _checkedResourceIds = new HashSet<int>( reservation.ReservationResources.Select( rr => rr.ResourceId ).Union( checker._extraResourceIds ) );
                 var checkedLocationIds = new HashSet<int>( _relatedLocationIds.Union( checker._extraLocationFamilyIds ) );
                 _relatedReservations = checker._candidateReservations
                     .Where( r => r.Id != reservation.Id )
                     .Where( r =>
-                        checker._isEveryLocationChecked ||
+                        checker._candidateScope == CandidateScope.EveryLocation ||
                         r.ReservationLocations.Any( rl => checkedLocationIds.Contains( rl.LocationId ) ) ||
                         r.ReservationResources.Any( rr => _checkedResourceIds.Contains( rr.ResourceId ) ) )
                     .ToList();
@@ -243,8 +302,10 @@ namespace com.bemaservices.RoomManagement.Model
             /// <returns>The reserved location identifiers.</returns>
             public HashSet<int> GetReservedLocationIds( bool areAncestorsReturned = true )
             {
+                EnsureLocationsAreChecked();
+
                 var bookedLocationIds = ExistingSummaries
-                    .Where( s => _checker._isEveryLocationChecked || s.ReservationLocations.Any( rl => _relatedLocationIds.Contains( rl.LocationId ) ) )
+                    .Where( s => _checker._candidateScope == CandidateScope.EveryLocation || s.ReservationLocations.Any( rl => _relatedLocationIds.Contains( rl.LocationId ) ) )
                     .ToList()
                     .WhereConflictsExist( NewSummaries )
                     .SelectMany( s => s.ReservationLocations
@@ -274,6 +335,8 @@ namespace com.bemaservices.RoomManagement.Model
             /// <returns>The distinct location conflicts.</returns>
             public List<ReservationConflict> GetLocationConflicts( int locationId )
             {
+                EnsureLocationsAreChecked();
+
                 var familyIds = new HashSet<int>( _checker._locationFamilies.GetFamilyIds( locationId ) );
                 return ExistingSummaries
                     .Where( s => s.ReservationLocations.Any( rl => familyIds.Contains( rl.LocationId ) ) )
@@ -359,6 +422,19 @@ namespace com.bemaservices.RoomManagement.Model
                         } ) )
                     .Distinct()
                     .ToList();
+            }
+
+            /// <summary>
+            /// Stops a location check on a resource-only checker, which didn't load the reservations sharing a location and so
+            /// would quietly miss their conflicts.
+            /// </summary>
+            /// <exception cref="InvalidOperationException">The checker was created with <see cref="ForResource" />.</exception>
+            private void EnsureLocationsAreChecked()
+            {
+                if ( _checker._candidateScope == CandidateScope.ExtraResourcesOnly )
+                {
+                    throw new InvalidOperationException( "A resource-only conflict checker can't check locations." );
+                }
             }
 
             /// <summary>

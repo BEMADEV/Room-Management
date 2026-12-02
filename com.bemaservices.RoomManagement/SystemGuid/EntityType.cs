@@ -32,6 +32,12 @@ namespace com.bemaservices.RoomManagement.SystemGuid
         public const string RESERVATION_LOCATION = "07084E96-2907-4741-80DF-016AB5981D12";
 
         /// <summary>
+        /// The reservation question. Migration 013 registered this Guid; migration 050 reconciles the entity type row so
+        /// the model can declare it.
+        /// </summary>
+        public const string RESERVATION_QUESTION = "F42FB8A5-D646-4FA8-AABE-D47B53A9CE35";
+
+        /// <summary>
         /// The reservation resource
         /// </summary>
         public const string RESERVATION_RESOURCE = "A9A1F735-0298-4137-BCC1-A9117B6543C9";

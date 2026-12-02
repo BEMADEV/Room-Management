@@ -10,7 +10,7 @@
         "test": "jest"
     },
     "dependencies": {
-        "@rockrms/obsidian-framework": "^17.6.1"
+        "@rockrms/obsidian-framework": "18.2.4"
     },
     "devDependencies": {
         "@sparkdevnetwork/eslint-config-rock-recommended": "^1.0.4",

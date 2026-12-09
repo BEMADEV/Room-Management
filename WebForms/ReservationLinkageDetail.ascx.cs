@@ -150,6 +150,14 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         #region Fields
 
         /// <summary>
+        /// The page parameter keys.
+        /// </summary>
+        private static class PageParameterKey
+        {
+            public const string ReservationId = "ReservationId";
+        }
+
+        /// <summary>
         /// Class AttributeKey.
         /// </summary>
         protected static class AttributeKey
@@ -285,7 +293,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             base.OnLoad( e );
             if ( !Page.IsPostBack )
             {
-                hfReservationId.Value = PageParameter( "ReservationId" );
+                hfReservationId.Value = PageParameter( PageParameterKey.ReservationId );
                 using ( var rockContext = new RockContext() )
                 {
                     Init_SetValuesFromReservation();
@@ -391,7 +399,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         private void ExitWizard()
         {
             Dictionary<string, string> qryParams = new Dictionary<string, string>();
-            qryParams.Add( "ReservationId", PageParameter( "ReservationId" ) );
+            qryParams.Add( "ReservationId", PageParameter( PageParameterKey.ReservationId ) );
             NavigateToParentPage( qryParams );
         }
 
@@ -497,6 +505,13 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 var rockContext = new RockContext();
                 var eventItemService = new EventItemService( rockContext );
                 var eventItem = eventItemService.Get( eipSelectedEvent.SelectedValueAsId().Value );
+
+                // The picked event may have been deleted since the picker loaded
+                if ( eventItem == null )
+                {
+                    return;
+                }
+
                 var eventItemOccurrences = eventItem.EventItemOccurrences;
                 if ( eventItemOccurrences.Any() )
                 {
@@ -716,11 +731,13 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         #region Reservation Event Occurrence  Methods
 
         /// <summary>
-        /// Starts the workflow.
+        /// Launches the block's Completion Workflow, if one is set, after the wizard links the reservation to an event
+        /// occurrence. The workflow gets the reservation and the occurrence that was just linked.
         /// </summary>
-        /// <param name="rockContext">The workflow service.</param>
-        /// <param name="reservation">The reservation.</param>
-        protected void LaunchPostWizardWorkflow( RockContext rockContext, Reservation reservation )
+        /// <param name="rockContext">The rock context.</param>
+        /// <param name="reservation">The linked reservation.</param>
+        /// <param name="eventItemOccurrence">The event occurrence it was linked to.</param>
+        protected void LaunchPostWizardWorkflow( RockContext rockContext, Reservation reservation, EventItemOccurrence eventItemOccurrence )
         {
             //Set Completion Workflow
             var workFlowGuid = GetAttributeValue( AttributeKey.CompletionWorkflow ).AsGuidOrNull();
@@ -742,9 +759,10 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                         workflow.SetAttributeValue( "Reservation", reservation.Guid );
                     }
 
-                    if ( reservation.EventItemOccurrence != null )
+                    // Use the occurrence just linked; Reservation.EventItemOccurrence is an older, separate field
+                    if ( eventItemOccurrence != null )
                     {
-                        workflow.SetAttributeValue( "EventItemOccurrenceGuid", reservation.EventItemOccurrence.Guid );
+                        workflow.SetAttributeValue( "EventItemOccurrenceGuid", eventItemOccurrence.Guid );
                     }
 
                     // launch workflow
@@ -833,13 +851,13 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     if ( eventCalendarItem.Attributes.Count > 0 )
                     {
                         wpAttributes.Visible = true;
-                        phEventItemAttributes.Controls.Add( new LiteralControl( String.Format( "<h3>{0}</h3>", eventCalendarService.Get( eventCalendarId ).Name ) ) );
+                        // The calendar could be deleted mid-wizard; its name is also encoded since it goes straight into the markup
+                        phEventItemAttributes.Controls.Add( new LiteralControl( String.Format( "<h3>{0}</h3>", Server.HtmlEncode( eventCalendarService.Get( eventCalendarId )?.Name ) ) ) );
                         Rock.Attribute.Helper.AddEditControls( eventCalendarItem, phEventItemAttributes, true, BlockValidationGroup );
                     }
-                    else
-                    {
-                        wpAttributes.Visible = false;
-                    }
+
+                    // No else: the panel starts hidden above, and a later calendar without attributes
+                    // mustn't hide the fields already added for an earlier one
                 }
             }
         }
@@ -948,8 +966,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             if ( calendarGuid != null )
             {
                 var calendarService = new EventCalendarService( rockContext );
+                // The Default Calendar setting can still point at a calendar that has since been deleted
                 var calendar = calendarService.Get( calendarGuid.Value );
-                defaultCalendarId = calendar.Id;
+                defaultCalendarId = calendar?.Id ?? -1;
             }
 
             cblCalendars.Items.Clear();
@@ -1218,10 +1237,10 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                             result.ReservationId = reservation.Id.ToString();
                             result.ReservationName = reservation.Name;
 
+                            // Only a completed linkage launches the Completion Workflow
+                            LaunchPostWizardWorkflow( rockContext, reservation, eventItemOccurrence );
                         }
                     }
-
-                    LaunchPostWizardWorkflow( rockContext, reservation );
                 }
             }
 

@@ -39,9 +39,24 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
     [Category( "BEMA Services > Room Management" )]
     [Description( "Block for viewing the availability of resources." )]
 
-    [LinkedPage( "Detail Page" )]
+    [LinkedPage( "Detail Page",
+        Key = AttributeKey.DetailPage,
+        IsRequired = true,
+        Order = 0 )]
     public partial class AvailabilityList : Rock.Web.UI.RockBlock
     {
+        #region Keys
+
+        /// <summary>
+        /// The block setting keys.
+        /// </summary>
+        private static class AttributeKey
+        {
+            public const string DetailPage = "DetailPage";
+        }
+
+        #endregion Keys
+
         #region Control Methods
 
         /// <summary>
@@ -92,7 +107,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         {
             var parms = new Dictionary<string, string>();
             parms.Add( "ResourceId", e.RowKeyValue.ToString() );
-            NavigateToLinkedPage( "DetailPage", parms );
+            NavigateToLinkedPage( AttributeKey.DetailPage, parms );
         }
 
         /// <summary>
@@ -104,7 +119,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         {
             var parms = new Dictionary<string, string>();
             parms.Add( "LocationId", e.RowKeyValue.ToString() );
-            NavigateToLinkedPage( "DetailPage", parms );
+            NavigateToLinkedPage( AttributeKey.DetailPage, parms );
         }
 
 
@@ -324,10 +339,22 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Binds the locations grid.
+        /// Binds the locations grid. A parent location or campus filter is required, since without one this would load
+        /// and check every active named location in Rock; until one is chosen the grid shows a prompt instead.
         /// </summary>
         private void BindLocationsGrid()
         {
+            if ( !lipLocation.SelectedValueAsInt().HasValue && !cpCampus.SelectedValuesAsInt.Any() )
+            {
+                gLocations.EmptyDataText = "Select a parent location or campus to see location availability.";
+                gLocations.DataSource = new List<object>();
+                gLocations.DataBind();
+                return;
+            }
+
+            // An empty value restores Rock's default "No Locations Found"
+            gLocations.EmptyDataText = string.Empty;
+
             var rockContext = new RockContext();
             var reservationService = new ReservationService( rockContext );
             var locationService = new LocationService( rockContext );
@@ -354,8 +381,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 var locationIdList = new List<int>();
                 foreach ( var campusId in cpCampus.SelectedValuesAsInt )
                 {
+                    // A saved filter can still hold a campus that has since been deleted
                     var campusCache = CampusCache.Get( campusId );
-                    if ( campusCache.LocationId != null )
+                    if ( campusCache != null && campusCache.LocationId != null )
                     {
                         locationIdList.AddRange( locationService.GetAllDescendents( campusCache.LocationId.Value ).Select( l => l.Id ) );
                         locationIdList.Add( campusCache.LocationId.Value );
@@ -369,16 +397,20 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
 
             var locationList = locationQry.ToList();
             var locationIds = locationList.Select( l => l.Id ).ToList();
-            var locationResourceList = new ResourceService( rockContext ).Queryable().Where( r => r.LocationId.HasValue && locationIds.Contains( r.LocationId.Value ) ).ToList();
+            var locationResourceList = new ResourceService( rockContext )
+                .Queryable()
+                .Where( r => r.LocationId.HasValue && locationIds.Contains( r.LocationId.Value ) )
+                .ToList();
+
+            var resourcesByLocationId = locationResourceList
+                .Where( r => r.LocationId.HasValue )
+                .GroupBy( r => r.LocationId.Value )
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.Select( r => Server.HtmlEncode( r.Name ) + " (" + r.Quantity + ")" ).ToList().AsDelimited( "</br>" ) );
 
             var reservationQueryOptions = new ReservationQueryOptions();
-            reservationQueryOptions.ApprovalStates = new List<ReservationApprovalState> {
-                ReservationApprovalState.Approved,
-                ReservationApprovalState.PendingInitialApproval,
-                ReservationApprovalState.PendingSpecialApproval,
-                ReservationApprovalState.PendingFinalApproval,
-                ReservationApprovalState.ChangesNeeded
-            };
+            reservationQueryOptions.ApprovalStates = ReservationApprovalStateSets.GetActiveStates();
             reservationQueryOptions.LocationIds = locationIds;
             var reservationQry = reservationService.Queryable( reservationQueryOptions ).AsNoTracking();
 
@@ -388,20 +420,61 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             var filterEndDateTime = dtpEndDateTime.SelectedDateTime ?? today.AddMonths( 1 );
             var reservationSummaryList = reservationQry.GetReservationSummaries( filterStartDateTime, filterEndDateTime, false );
 
+            var reservationSummariesByLocationId = reservationSummaryList
+                .SelectMany( r => r.ReservationLocations
+                    .Where( rl => rl.ApprovalState != ReservationLocationApprovalState.Denied )
+                    .Select( rl => new { rl.LocationId, ReservationSummary = r } ) )
+                .GroupBy( x => x.LocationId )
+                .ToDictionary( g => g.Key, g => g.Select( x => x.ReservationSummary ).ToList() );
+
             // Bind to Grid
-            gLocations.DataSource = locationList.Select( l => new
+            gLocations.DataSource = locationList.OrderBy( l => l.Name ).Select( l =>
             {
-                Id = l.Id,
-                Name = String.Format( "{0}<small>{1}{2}</small>",
-                            l.Name,
-                            locationResourceList.Where( r => r.LocationId.HasValue && r.LocationId == l.Id ).Any() ? "</br>" : String.Empty,
-                            locationResourceList.Where( r => r.LocationId.HasValue && r.LocationId == l.Id ).Select( r => r.Name + " (" + r.Quantity + ")" ).ToList().AsDelimited( "</br>" ) ),
-                MaxOccupants = l.FirmRoomThreshold,
-                IsAvailable = !reservationSummaryList.Any( r => r.ReservationLocations.Any( rl => rl.ApprovalState != ReservationLocationApprovalState.Denied && rl.LocationId == l.Id ) ),
-                Availability = reservationSummaryList.Any( r => r.ReservationLocations.Any( rl => rl.ApprovalState != ReservationLocationApprovalState.Denied && rl.LocationId == l.Id ) ) ? reservationSummaryList.Where( r => r.ReservationLocations.Any( rl => rl.ApprovalState != ReservationLocationApprovalState.Denied && rl.LocationId == l.Id ) ).Select( r => r.ReservationName + "</br>" + r.ReservationDateTimeDescription ).ToList().AsDelimited( "</br></br>" ) : "Available"
-            } ).OrderBy( l => l.Name ).ToList();
+                var locationReservations = reservationSummariesByLocationId.ContainsKey( l.Id )
+                    ? reservationSummariesByLocationId[l.Id]
+                    : new List<ReservationSummary>();
+
+                var locationResourceText = resourcesByLocationId.ContainsKey( l.Id )
+                    ? resourcesByLocationId[l.Id]
+                    : string.Empty;
+
+                return new
+                {
+                    Id = l.Id,
+                    // These columns render HTML, so encode the names they contain
+                    Name = String.Format( "{0}<small>{1}{2}</small>",
+                                Server.HtmlEncode( l.Name ),
+                                locationResourceText.IsNotNullOrWhiteSpace() ? "</br>" : String.Empty,
+                                locationResourceText ),
+                    MaxOccupants = l.FirmRoomThreshold,
+                    IsAvailable = !locationReservations.Any(),
+                    Availability = locationReservations.Any()
+                        ? locationReservations.Select( r => Server.HtmlEncode( r.ReservationName ) + "</br>" + r.ReservationDateTimeDescription ).ToList().AsDelimited( "</br></br>" )
+                        : "Available"
+                };
+            } ).ToList();
             gLocations.EntityTypeId = EntityTypeCache.Get<Location>().Id;
             gLocations.DataBind();
+        }
+
+        /// <summary>
+        /// Gets the most of a resource in use at any one moment. Walks through every booking's start (+quantity) and end
+        /// (-quantity) in time order, keeping a running total; at the same moment, ends are counted before starts, so a
+        /// booking that ends exactly when another starts doesn't overlap it, matching the reservation conflict checks.
+        /// </summary>
+        /// <param name="quantityChanges">Each booking's start time with its quantity and end time with its negative quantity.</param>
+        /// <returns>The peak quantity in use, or 0 if there are no bookings.</returns>
+        private static int GetPeakQuantity( IEnumerable<KeyValuePair<DateTime, int>> quantityChanges )
+        {
+            var inUse = 0;
+            var peak = 0;
+            foreach ( var change in quantityChanges.OrderBy( c => c.Key ).ThenBy( c => c.Value ) )
+            {
+                inUse += change.Value;
+                peak = Math.Max( peak, inUse );
+            }
+
+            return peak;
         }
 
         /// <summary>
@@ -413,7 +486,10 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             var reservationService = new ReservationService( rockContext );
             var resourceService = new ResourceService( rockContext );
 
-            var resourceQry = resourceService.Queryable().AsNoTracking();
+            // Load each resource's campus and location with it; the grid shows both for every row
+            var resourceQry = resourceService.Queryable().AsNoTracking()
+                .Include( r => r.Campus )
+                .Include( r => r.Location );
             if ( cpResource.SelectedValueAsInt().HasValue )
             {
                 int categoryId = cpResource.SelectedValueAsInt().Value;
@@ -429,13 +505,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             var resourceIdList = resourceList.Select( r => r.Id ).ToList();
 
             var reservationQryOptions = new ReservationQueryOptions();
-            reservationQryOptions.ApprovalStates = new List<ReservationApprovalState> {
-                ReservationApprovalState.PendingInitialApproval
-                ,ReservationApprovalState.PendingSpecialApproval
-                ,ReservationApprovalState.PendingFinalApproval
-                ,ReservationApprovalState.Approved
-                ,ReservationApprovalState.ChangesNeeded
-                };
+            reservationQryOptions.ApprovalStates = ReservationApprovalStateSets.GetActiveStates();
             reservationQryOptions.ResourceIds = resourceIdList;
 
             var reservationQry = reservationService.Queryable( reservationQryOptions ).AsNoTracking();
@@ -446,24 +516,69 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             var filterEndDateTime = dtpEndDateTime.SelectedDateTime ?? today.AddMonths( 1 );
             var reservationSummaryList = reservationQry.GetReservationSummaries( filterStartDateTime, filterEndDateTime, false );
 
+            var reservationSummariesInWindow = reservationSummaryList
+                .Where( reservationSummary => ReservationExtensionMethods.TimesOverlap(
+                    reservationSummary.ReservationStartDateTime,
+                    reservationSummary.ReservationEndDateTime,
+                    filterStartDateTime,
+                    filterEndDateTime ) )
+                .ToList();
+
+            // Each occurrence books its quantity from its start to its end (setup and cleanup included); availability
+            // is based on the most of each resource in use at any one time, not the total across the whole window
+            var reservedQuantityByResourceId = reservationSummariesInWindow
+                .SelectMany( reservationSummary => reservationSummary.ReservationResources
+                    .Where( rr => rr.Quantity.HasValue && rr.ApprovalState != ReservationResourceApprovalState.Denied )
+                    .Select( rr => new
+                    {
+                        rr.ResourceId,
+                        Quantity = rr.Quantity.Value,
+                        Start = reservationSummary.ReservationStartDateTime,
+                        End = reservationSummary.ReservationEndDateTime
+                    } ) )
+                .GroupBy( booking => booking.ResourceId )
+                .ToDictionary(
+                    g => g.Key,
+                    g => GetPeakQuantity( g.SelectMany( booking => new[]
+                    {
+                        new KeyValuePair<DateTime, int>( booking.Start, booking.Quantity ),
+                        new KeyValuePair<DateTime, int>( booking.End, -booking.Quantity )
+                    } ) ) );
+
+            var reservationDetailsByResourceId = reservationSummaryList
+                .SelectMany( reservation => reservation.ReservationResources
+                    .Where( rr => rr.ApprovalState != ReservationResourceApprovalState.Denied )
+                    .Select( rr => new { rr.ResourceId, Text = Server.HtmlEncode( reservation.ReservationName ) + "</br>" + reservation.ReservationDateTimeDescription } ) )
+                .GroupBy( x => x.ResourceId )
+                .ToDictionary( g => g.Key, g => g.Select( x => x.Text ).ToList().AsDelimited( "</br></br>" ) );
+
             // Bind to Grid
-            gResources.DataSource = resourceList.Select( resource =>
+            gResources.DataSource = resourceList.OrderBy( r => r.Name ).Select( resource =>
             {
-                var reservedResources = reservationSummaryList.Where( reservationSummary =>
-                     ( reservationSummary.ReservationStartDateTime > filterStartDateTime || reservationSummary.ReservationEndDateTime > filterStartDateTime ) &&
-                     ( reservationSummary.ReservationStartDateTime < filterEndDateTime || reservationSummary.ReservationEndDateTime < filterEndDateTime )
-                    ).DistinctBy( reservationSummary => reservationSummary.Id ).Sum( reservationSummary => reservationSummary.ReservationResources.Where( rr => rr.Quantity.HasValue && rr.ApprovalState != ReservationResourceApprovalState.Denied && rr.ResourceId == resource.Id ).Sum( rr => rr.Quantity.Value ) );
+                var reservedResources = reservedQuantityByResourceId.ContainsKey( resource.Id )
+                    ? reservedQuantityByResourceId[resource.Id]
+                    : 0;
+
+                var resourceAvailabilityText = reservationDetailsByResourceId.ContainsKey( resource.Id )
+                    ? reservationDetailsByResourceId[resource.Id]
+                    : string.Empty;
+
                 return new
                 {
                     Id = resource.Id,
-                    Name = resource.Name,
-                    PhotoUrl = Resource.GetPhotoUrl( resource, 200, 200 ),
+
+                    // The Name template and Availability column render HTML, so encode the names they contain
+                    Name = Server.HtmlEncode( resource.Name ),
+                    // GetFile ignores size parameters; the room-management-availability-photo CSS class sizes the thumbnail
+                    PhotoUrl = Resource.GetPhotoUrl( resource ),
                     Campus = resource.Campus,
-                    LocationName = ( resource.Location == null ) ? "" : resource.Location.Name,
+                    LocationName = ( resource.Location == null ) ? "" : Server.HtmlEncode( resource.Location.Name ),
                     IsAvailable = !resource.Quantity.HasValue ? true : ( resource.Quantity - reservedResources > 0 ),
-                    Availability = ( !resource.Quantity.HasValue || resource.Quantity - reservedResources > 0 ) ? String.Format( "{0} Available", resource.Quantity - reservedResources ) : reservationSummaryList.Where( reservation => reservation.ReservationResources.Any( rr => rr.ApprovalState != ReservationResourceApprovalState.Denied && rr.ResourceId == resource.Id ) ).Select( reservation => reservation.ReservationName + "</br>" + reservation.ReservationDateTimeDescription ).ToList().AsDelimited( "</br></br>" )
+                    Availability = ( !resource.Quantity.HasValue || resource.Quantity - reservedResources > 0 )
+                        ? String.Format( "{0} Available", resource.Quantity - reservedResources )
+                        : resourceAvailabilityText
                 };
-            } ).OrderBy( l => l.Name ).ToList();
+            } ).ToList();
             gResources.EntityTypeId = EntityTypeCache.Get<Resource>().Id;
             gResources.DataBind();
         }

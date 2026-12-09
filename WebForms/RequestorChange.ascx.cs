@@ -40,6 +40,18 @@ namespace RockWeb.Plugins.com_bemadev.RoomReservation
     [Description( "Allows reservations to have their requestors reassigned." )]
     public partial class RequestorChange : Rock.Web.UI.RockBlock
     {
+        #region Keys
+
+        /// <summary>
+        /// The page parameter keys.
+        /// </summary>
+        private static class PageParameterKey
+        {
+            public const string PersonGuid = "PersonGuid";
+        }
+
+        #endregion Keys
+
         #region Fields
 
         // used for private variables
@@ -79,7 +91,7 @@ namespace RockWeb.Plugins.com_bemadev.RoomReservation
             if ( !Page.IsPostBack )
             {
                 var rockContext = new RockContext();
-                var personGuid = PageParameter( "PersonGuid" ).AsGuidOrNull();
+                var personGuid = PageParameter( PageParameterKey.PersonGuid ).AsGuidOrNull();
                 if ( personGuid.HasValue )
                 {
                     var personAlias = new PersonAliasService( rockContext ).Get( personGuid.Value );
@@ -110,7 +122,7 @@ namespace RockWeb.Plugins.com_bemadev.RoomReservation
         }
 
         /// <summary>
-        /// Handles the Click event of the btnChange control.
+        /// Reassigns only selected reservation roles held by the old person; used by the Change Requestors action.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
@@ -150,15 +162,21 @@ namespace RockWeb.Plugins.com_bemadev.RoomReservation
 
                             foreach ( var reservation in reservations )
                             {
-                                if ( roles.Contains( "Requester" ) )
+                                if ( roles.Contains( "Requester" ) &&
+                                    reservation.RequesterAliasId.HasValue &&
+                                    oldAliasList.Contains( reservation.RequesterAliasId.Value ) )
                                 {
                                     reservation.RequesterAliasId = newPersonAliasId;
                                 }
-                                if ( roles.Contains( "EventContact" ) )
+                                if ( roles.Contains( "EventContact" ) &&
+                                    reservation.EventContactPersonAliasId.HasValue &&
+                                    oldAliasList.Contains( reservation.EventContactPersonAliasId.Value ) )
                                 {
                                     reservation.EventContactPersonAliasId = newPersonAliasId;
                                 }
-                                if ( roles.Contains( "AdminContact" ) )
+                                if ( roles.Contains( "AdminContact" ) &&
+                                    reservation.AdministrativeContactPersonAliasId.HasValue &&
+                                    oldAliasList.Contains( reservation.AdministrativeContactPersonAliasId.Value ) )
                                 {
                                     reservation.AdministrativeContactPersonAliasId = newPersonAliasId;
                                 }
@@ -169,8 +187,10 @@ namespace RockWeb.Plugins.com_bemadev.RoomReservation
                             nbMessage.Text = "Transfer Success.";
                             nbMessage.Visible = true;
                         }
-                        catch
+                        catch ( Exception ex )
                         {
+                            // Log the failure so it can be diagnosed; the person still gets the short message
+                            this.LogException( ex );
                             nbMessage.NotificationBoxType = NotificationBoxType.Danger;
                             nbMessage.Text = "An error occurred.";
                             nbMessage.Visible = true;

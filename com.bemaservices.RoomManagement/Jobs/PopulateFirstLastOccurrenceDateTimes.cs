@@ -58,12 +58,14 @@ namespace com.bemaservices.RoomManagement.Jobs
         /// The reservation records updated
         /// </summary>
         private int _reservationRecordsUpdated = 0;
+        /// <summary>
+        /// The reservation records that failed to update.
+        /// </summary>
+        private int _reservationRecordsFailed = 0;
 
         /// <summary>
-        /// Executes the specified context.
+        /// Fills in missing first and last occurrence dates on reservations. Once none are missing, the job deletes itself.
         /// </summary>
-        /// <exception cref="System.NotImplementedException"></exception>
-
         public override void Execute()
         {
             _commandTimeout = GetAttributeValue( "CommandTimeout" ).AsIntegerOrNull() ?? 3600;
@@ -95,18 +97,24 @@ namespace com.bemaservices.RoomManagement.Jobs
             this.UpdateLastStatusMessage( $@"Remaining Reservation Records: {_remainingReservationRecords},
                     Reservation Records Loaded: {_reservationRecordsLoaded}, 
                     Reservation Records Read: {_reservationRecordsRead}, 
-                    Reservation Records Updated: { _reservationRecordsUpdated}
+                    Reservation Records Updated: {_reservationRecordsUpdated},
+                    Reservation Records Failed: {_reservationRecordsFailed}
                     " );
         }
 
         /// <summary>
-        /// Migrates the page views data.
+        /// Updates missing occurrence timestamps for reservations. One failing reservation doesn't stop the rest.
+        /// Failures are logged as a single exception per run, since the same reservations keep failing every
+        /// night until their schedules are fixed and one entry per reservation would flood the exception log.
         /// </summary>
         private void PopulateOccurrenceData( )
         {
             List<int> reservationIdList = new List<int>();
+            var failedReservationIds = new List<int>();
+            Exception firstFailure = null;
             _reservationRecordsUpdated = 0;
             _reservationRecordsRead = 0;
+            _reservationRecordsFailed = 0;
             using ( var rockContext = new RockContext() )
             {
                 reservationIdList = new ReservationService( rockContext ).Queryable()
@@ -117,9 +125,9 @@ namespace com.bemaservices.RoomManagement.Jobs
             }
             _reservationRecordsLoaded = reservationIdList.Count();
 
-            try
+            foreach ( var reservationId in reservationIdList )
             {
-                foreach ( var reservationId in reservationIdList )
+                try
                 {
                     using ( var rockContext = new RockContext() )
                     {
@@ -131,24 +139,30 @@ namespace com.bemaservices.RoomManagement.Jobs
                         {
                             _reservationRecordsRead++;
 
-                            try
-                            {
-                                reservation = reservationService.SetFirstLastOccurrenceDateTimes( reservation );
-                                rockContext.SaveChanges();
-                                _reservationRecordsUpdated++;
-                            }
-                            catch
-                            {
-
-                            }
-
+                            reservation = reservationService.SetFirstLastOccurrenceDateTimes( reservation );
+                            rockContext.SaveChanges();
+                            _reservationRecordsUpdated++;
                         }
                     }
                 }
+                catch ( Exception ex )
+                {
+                    _reservationRecordsFailed++;
+                    failedReservationIds.Add( reservationId );
+                    firstFailure = firstFailure ?? ex;
+                }
             }
-            catch
-            {
 
+            // Log one summary for the run, with the first error attached for its stack trace
+            if ( failedReservationIds.Any() )
+            {
+                const int maxListedIds = 25;
+                var listedIds = string.Join( ", ", failedReservationIds.Take( maxListedIds ) );
+                var moreIds = failedReservationIds.Count > maxListedIds ? string.Format( " and {0} more", failedReservationIds.Count - maxListedIds ) : string.Empty;
+
+                ExceptionLogService.LogException(
+                    new Exception( string.Format( "Failed to populate occurrence timestamps for {0} reservation(s): {1}{2}.", failedReservationIds.Count, listedIds, moreIds ), firstFailure ),
+                    System.Web.HttpContext.Current );
             }
         }
     }

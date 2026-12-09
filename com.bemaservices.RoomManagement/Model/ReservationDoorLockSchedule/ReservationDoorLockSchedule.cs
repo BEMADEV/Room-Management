@@ -33,6 +33,7 @@ namespace com.bemaservices.RoomManagement.Model
     /// </summary>
     [Table( "_com_bemaservices_RoomManagement_ReservationDoorLockSchedule" )]
     [DataContract]
+    [Rock.SystemGuid.EntityTypeGuid( com.bemaservices.RoomManagement.SystemGuid.EntityType.RESERVATION_DOOR_LOCK_SCHEDULE )]
     public class ReservationDoorLockSchedule : Rock.Data.Model<ReservationDoorLockSchedule>, Rock.Data.IRockEntity
     {
         #region Entity Properties

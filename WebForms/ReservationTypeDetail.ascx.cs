@@ -51,6 +51,18 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
     [Description( "Displays the details of the given Reservation Type for editing." )]
     public partial class ReservationTypeDetail : RockBlock
     {
+        #region Keys
+
+        /// <summary>
+        /// The page parameter keys.
+        /// </summary>
+        private static class PageParameterKey
+        {
+            public const string ReservationTypeId = "ReservationTypeId";
+        }
+
+        #endregion Keys
+
         #region Attribute Keys and Values
 
         /// <summary>
@@ -191,7 +203,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
 
             if ( !Page.IsPostBack )
             {
-                ShowDetail( PageParameter( "ReservationTypeId" ).AsInteger() );
+                ShowDetail( PageParameter( PageParameterKey.ReservationTypeId ).AsInteger() );
             }
         }
 
@@ -264,6 +276,13 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             var rockContext = new RockContext();
             var reservationType = new ReservationTypeService( rockContext ).Get( hfReservationTypeId.Value.AsInteger() );
 
+            // Hiding the Edit button isn't enough; a crafted postback can still reach this handler
+            if ( reservationType == null || !CanAdministrate( reservationType ) )
+            {
+                mdDeleteWarning.Show( "You are not authorized to edit this reservation type.", ModalAlertType.Information );
+                return;
+            }
+
             LoadStateDetails( reservationType, rockContext );
             ShowEditDetails( reservationType );
         }
@@ -313,6 +332,15 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     reservationResourceService.DeleteRange( reservationResourceQry );
                     reservationLocationService.DeleteRange( reservationLocationQry );
                     reservationService.DeleteRange( reservationQry );
+
+                    // Remove the reservation attributes that only apply to this type, so they aren't left orphaned;
+                    // their values (including any left by the reservations deleted above) are cascade-deleted with them
+                    var attributeService = new AttributeService( rockContext );
+                    var reservationTypeAttributes = attributeService
+                        .GetByEntityTypeQualifier( new Reservation().TypeId, "ReservationTypeId", reservationType.Id.ToString(), true )
+                        .ToList();
+                    attributeService.DeleteRange( reservationTypeAttributes );
+
                     reservationTypeService.Delete( reservationType );
 
                     rockContext.SaveChanges();
@@ -368,6 +396,14 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 AttributeQualifierService qualifierService = new AttributeQualifierService( rockContext );
 
                 int reservationTypeId = int.Parse( hfReservationTypeId.Value );
+
+                // Only someone who could open the editor may save; hiding the buttons doesn't stop a crafted postback
+                var reservationTypeToAuthorize = reservationTypeId == 0 ? new ReservationType() : reservationTypeService.Get( reservationTypeId );
+                if ( reservationTypeToAuthorize == null || !CanAdministrate( reservationTypeToAuthorize ) )
+                {
+                    mdDeleteWarning.Show( "You are not authorized to edit this reservation type.", ModalAlertType.Information );
+                    return;
+                }
 
                 if ( reservationTypeId == 0 )
                 {
@@ -558,7 +594,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             }
             else
             {
-                string reservationTypeId = PageParameter( "ReservationTypeId" );
+                string reservationTypeId = PageParameter( PageParameterKey.ReservationTypeId );
                 if ( !string.IsNullOrWhiteSpace( reservationTypeId ) )
                 {
                     ShowDetail( reservationTypeId.AsInteger() );
@@ -617,7 +653,8 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             AttributesState.Where( a => !a.Guid.Equals( attributeGuid ) ).Select( a => a.Key ).ToList().ForEach( a => reservedKeyNames.Add( a ) );
             edtAttributes.AllowSearchVisible = true;
             edtAttributes.ReservedKeyNames = reservedKeyNames.ToList();
-            edtAttributes.SetAttributeProperties( attribute, typeof( ReservationType ) );
+            // These attributes belong to reservations (qualified by reservation type), so reserve Reservation's property names as keys
+            edtAttributes.SetAttributeProperties( attribute, typeof( Reservation ) );
 
             ShowDialog( "Attributes" );
         }
@@ -860,7 +897,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// gs the statuses_ show edit.
+        /// Populates and opens the approval-group dialog for adding or editing a reservation-type approval group.
         /// </summary>
         /// <param name="reservationApprovalGroupGuid">The reservation approval group unique identifier.</param>
         protected void gApprovalGroups_ShowEdit( Guid reservationApprovalGroupGuid )
@@ -888,7 +925,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 cpCampus.SelectedCampusId = reservationApprovalGroup.CampusId;
             }
 
-            hfAddMinistryGuid.Value = reservationApprovalGroupGuid.ToString();
+            hfAddApprovalGroupGuid.Value = reservationApprovalGroupGuid.ToString();
             ShowDialog( "RESERVATIONAPPROVALGROUPS", true );
         }
 
@@ -1044,12 +1081,15 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             {
                 reservationWorkflowTrigger = new ReservationWorkflowTrigger();
             }
-            try
+            // The workflow type is required in the dialog, but that's only enforced in the browser
+            var workflowTypeId = ddlWorkflowType.SelectedValueAsId();
+            if ( !workflowTypeId.HasValue )
             {
-                reservationWorkflowTrigger.WorkflowType = new WorkflowTypeService( new RockContext() ).Get( ddlWorkflowType.SelectedValueAsId().Value );
+                return;
             }
-            catch { }
-            reservationWorkflowTrigger.WorkflowTypeId = ddlWorkflowType.SelectedValueAsId().Value;
+
+            reservationWorkflowTrigger.WorkflowType = new WorkflowTypeService( new RockContext() ).Get( workflowTypeId.Value );
+            reservationWorkflowTrigger.WorkflowTypeId = workflowTypeId.Value;
             reservationWorkflowTrigger.TriggerType = ddlTriggerType.SelectedValueAsEnum<com.bemaservices.RoomManagement.Model.ReservationWorkflowTriggerType>();
             reservationWorkflowTrigger.QualifierValue = String.Format( "|{0}|{1}|", ddlPrimaryQualifier.SelectedValue, ddlSecondaryQualifier.SelectedValue );
             if ( !reservationWorkflowTrigger.IsValid )
@@ -1173,7 +1213,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Updates the trigger qualifiers.
+        /// Shows the "From"/"To" approval-state dropdowns for State Changed triggers (clearing them for other
+        /// trigger types) and re-selects the states saved in the edited trigger's qualifier value.
+        /// Called when the trigger dialog opens and when the trigger type changes.
         /// </summary>
         private void UpdateTriggerQualifiers()
         {
@@ -1214,19 +1256,20 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
 
                 ddlPrimaryQualifier.Visible = ddlSecondaryQualifier.Visible = isQualifierDropdownsVisible;
 
+                /*
+                    The qualifier is saved as |From|To| (the same format as Rock's ConnectionWorkflow.QualifierValue). Split it
+                    keeping empty entries so a blank "From" doesn't shift "To" into the "From" dropdown; From is part [1] and To is part [2].
+                    SetValue( string ) selects the blank (any state) option for an empty or unrecognized part instead of throwing.
+                */
                 if ( reservationWorkflowTrigger != null )
                 {
                     if ( reservationWorkflowTrigger.TriggerType == ddlTriggerType.SelectedValueAsEnum<com.bemaservices.RoomManagement.Model.ReservationWorkflowTriggerType>() )
                     {
-                        qualifierValues = reservationWorkflowTrigger.QualifierValue.SplitDelimitedValues();
-                        if ( isQualifierDropdownsVisible && qualifierValues.Length > 0 )
+                        qualifierValues = ( reservationWorkflowTrigger.QualifierValue ?? string.Empty ).Split( new char[] { '|' } );
+                        if ( isQualifierDropdownsVisible )
                         {
-                            ddlPrimaryQualifier.SelectedValue = qualifierValues[0];
-                        }
-
-                        if ( isQualifierDropdownsVisible && qualifierValues.Length > 1 )
-                        {
-                            ddlSecondaryQualifier.SelectedValue = qualifierValues[1];
+                            ddlPrimaryQualifier.SetValue( qualifierValues.Length > 1 ? qualifierValues[1] : string.Empty );
+                            ddlSecondaryQualifier.SetValue( qualifierValues.Length > 2 ? qualifierValues[2] : string.Empty );
                         }
                     }
                 }
@@ -1235,34 +1278,23 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Binds the connection workflows grid.
+        /// Binds the workflow triggers grid, ordered by workflow type and then trigger. A trigger whose workflow type has
+        /// been deleted is shown as missing rather than breaking the page, so it can be found and removed.
         /// </summary>
         private void BindReservationWorkflowTriggersGrid()
         {
-            SetReservationWorkflowTriggerListOrder( ReservationWorkflowTriggersState );
-            gWorkflowTriggers.DataSource = ReservationWorkflowTriggersState.Select( c => new
-            {
-                c.Id,
-                c.Guid,
-                WorkflowType = c.WorkflowType.Name,
-                Trigger = c.TriggerType.ConvertToString()
-            } ).ToList();
-            gWorkflowTriggers.DataBind();
-        }
-
-        /// <summary>
-        /// Sets the connection workflow list order.
-        /// </summary>
-        /// <param name="reservationWorkflowTriggerList">The connection workflow list.</param>
-        private void SetReservationWorkflowTriggerListOrder( List<ReservationWorkflowTrigger> reservationWorkflowTriggerList )
-        {
-            if ( reservationWorkflowTriggerList != null )
-            {
-                if ( reservationWorkflowTriggerList.Any() )
+            gWorkflowTriggers.DataSource = ReservationWorkflowTriggersState
+                .Select( c => new
                 {
-                    reservationWorkflowTriggerList.OrderBy( c => c.WorkflowType.Name ).ThenBy( c => c.TriggerType.ConvertToString() ).ToList();
-                }
-            }
+                    c.Id,
+                    c.Guid,
+                    WorkflowType = c.WorkflowType != null ? c.WorkflowType.Name : "(Missing Workflow Type)",
+                    Trigger = c.TriggerType.ConvertToString()
+                } )
+                .OrderBy( c => c.WorkflowType )
+                .ThenBy( c => c.Trigger )
+                .ToList();
+            gWorkflowTriggers.DataBind();
         }
 
         #endregion
@@ -1270,6 +1302,19 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         #endregion
 
         #region Internal Methods
+
+        /// <summary>
+        /// Determines whether the current person may edit the reservation type: they need Administrate on this block
+        /// or on the reservation type itself (Edit rights only allow adding and removing items). <see cref="ShowDetail(int)" />
+        /// uses this to decide whether to offer the editor, and the Edit and Save handlers check it again on the server,
+        /// since hidden buttons don't stop a crafted postback.
+        /// </summary>
+        /// <param name="reservationType">The reservation type, or a new unsaved one when adding.</param>
+        /// <returns><c>true</c> if the current person may edit the reservation type; otherwise, <c>false</c>.</returns>
+        private bool CanAdministrate( ReservationType reservationType )
+        {
+            return UserCanAdministrate || reservationType.IsAuthorized( Authorization.ADMINISTRATE, CurrentPerson );
+        }
 
         /// <summary>
         /// Shows the edit.
@@ -1298,7 +1343,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 }
 
                 // Admin rights are needed to edit a reservation type ( Edit rights only allow adding/removing items )
-                bool adminAllowed = UserCanAdministrate || reservationType.IsAuthorized( Authorization.ADMINISTRATE, CurrentPerson );
+                bool adminAllowed = CanAdministrate( reservationType );
                 pnlDetails.Visible = true;
                 hfReservationTypeId.Value = reservationType.Id.ToString();
                 lIcon.Text = string.Format( "<i class='{0}'></i>", reservationType.IconCssClass );

@@ -27,6 +27,7 @@ namespace com.bemaservices.RoomManagement.Model
     /// </summary>
     [Table( "_com_bemaservices_RoomManagement_Question" )]
     [DataContract]
+    [Rock.SystemGuid.EntityTypeGuid( com.bemaservices.RoomManagement.SystemGuid.EntityType.RESERVATION_QUESTION )]
     public class ReservationQuestion : Rock.Data.Model<ReservationQuestion>, Rock.Data.IRockEntity
     {
 

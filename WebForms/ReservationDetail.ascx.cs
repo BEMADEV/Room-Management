@@ -55,17 +55,17 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         "Workflow Entry Page",
         Description = "Page used to launch a new workflow of the selected type.",
         Order = 0,
-        Key = "WorkflowEntryPage",
+        Key = AttributeKey.WorkflowEntryPage,
         DefaultValue = Rock.SystemGuid.Page.WORKFLOW_ENTRY )]
     [LavaField(
         "Location Detail Template",
         Description = "A customizable template to dictate what details are displayed when selecting a location",
         Order = 1,
-        Key = "LocationDetailTemplate",
+        Key = AttributeKey.LocationDetailTemplate,
         DefaultValue = @"<div class='row'>
     {% if Location.ImageId != null %}
-        {% capture imgUrl %}/GetImage.ashx?guid={{Location.Image.Guid}}{% endcapture %}
-        {% capture imgTag %}<img src='{{imgUrl}}&maxwidth=200&maxheight=200'/>{% endcapture %}
+        {% capture imgUrl %}/GetFile.ashx?guid={{Location.Image.Guid}}{% endcapture %}
+        {% capture imgTag %}<img src='{{imgUrl}}' style='max-width:200px; max-height:200px; width:auto; height:auto;' />{% endcapture %}
         <div class='col-md-4'>
             <div class='photo'>
                 <a href='{{imgUrl}}' target='_blank'>{{imgTag}}</a>
@@ -82,14 +82,62 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
 </div>" )]
 
     [BooleanField(
-        "Is Additional Info Expanded By Default"
-        , Key = "IsAdditionalInfoExpanded"
-        , DefaultBooleanValue = false
-        , Order = 2 )]
+        "Is Additional Info Expanded By Default",
+        Key = AttributeKey.IsAdditionalInfoExpanded,
+        DefaultBooleanValue = false,
+        Order = 2 )]
 
     public partial class ReservationDetail : Rock.Web.UI.RockBlock
     {
+        #region Keys
+
+        /// <summary>
+        /// The block setting keys.
+        /// </summary>
+        private static class AttributeKey
+        {
+            public const string WorkflowEntryPage = "WorkflowEntryPage";
+            public const string LocationDetailTemplate = "LocationDetailTemplate";
+            public const string IsAdditionalInfoExpanded = "IsAdditionalInfoExpanded";
+        }
+
+        /// <summary>
+        /// The page parameter keys. Besides ReservationId, these prefill a new reservation from the URL.
+        /// </summary>
+        private static class PageParameterKey
+        {
+            public const string AdministrativeContactPersonAliasId = "AdministrativeContactPersonAliasId";
+            public const string CalendarDate = "CalendarDate";
+            public const string CampusId = "CampusId";
+            public const string CleanupTime = "CleanupTime";
+            public const string EventContactPersonAliasId = "EventContactPersonAliasId";
+            public const string ForeignGuid = "ForeignGuid";
+            public const string ForeignId = "ForeignId";
+            public const string ForeignKey = "ForeignKey";
+            public const string LocationId = "LocationId";
+            public const string LocationIds = "LocationIds";
+            public const string MinistryId = "MinistryId";
+            public const string Name = "Name";
+            public const string Note = "Note";
+            public const string NumberAttending = "NumberAttending";
+            public const string PhotoId = "PhotoId";
+            public const string ReservationId = "ReservationId";
+            public const string ReservationTypeId = "ReservationTypeId";
+            public const string ResourceId = "ResourceId";
+            public const string ResourceIds = "ResourceIds";
+            public const string ScheduleId = "ScheduleId";
+            public const string SetupTime = "SetupTime";
+        }
+
+        #endregion Keys
+
         #region Fields
+
+        /// <summary>
+        /// The saved reservation's first start, set just before the read-only door lock schedules grid is bound, so each
+        /// row's offsets can be shown as times without loading the reservation again. <c>null</c> when it has no schedule.
+        /// </summary>
+        private DateTime? _viewReservationFirstStartDateTime;
 
         /// <summary>
         /// The pending CSS
@@ -290,6 +338,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             this.AddConfigurationUpdateTrigger( upnlContent );
 
             btnDelete.Attributes["onclick"] = string.Format( "javascript: return Rock.dialogs.confirmDelete(event, '{0}');", Reservation.FriendlyTypeName );
+            btnCancelReservation.Attributes["onclick"] = "javascript: Rock.dialogs.confirmPreventOnCancel(event, 'Are you sure you want to cancel this reservation?');";
 
         }
 
@@ -302,7 +351,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             base.OnLoad( e );
             if ( !Page.IsPostBack )
             {
-                ShowDetail( PageParameter( "ReservationId" ).AsInteger() );
+                ShowDetail( PageParameter( PageParameterKey.ReservationId ).AsInteger() );
             }
             else
             {
@@ -375,7 +424,8 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         #region Events
 
         /// <summary>
-        /// Handles the Click event of the btnSave control.
+        /// Validates and saves the reservation, its nested entities, and their edited attributes.
+        /// Writes attribute history in the same transaction; the save hook handles property history and workflows.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
@@ -393,13 +443,11 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 LocationService locationService = new LocationService( rockContext );
                 LocationLayoutService locationLayoutService = new LocationLayoutService( rockContext );
                 ReservationService reservationService = new ReservationService( rockContext );
-                ReservationMinistryService reservationMinistryService = new ReservationMinistryService( rockContext );
                 ReservationResourceService reservationResourceService = new ReservationResourceService( rockContext );
                 ReservationLocationService reservationLocationService = new ReservationLocationService( rockContext );
                 ReservationDoorLockScheduleService reservationDoorLockScheduleService = new ReservationDoorLockScheduleService( rockContext );
 
                 Reservation reservation = null;
-                var changes = new History.HistoryChangeList();
 
                 if ( hfReservationId.Value.AsIntegerOrNull() != null )
                 {
@@ -420,29 +468,27 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     reservation.ApprovalState = ReservationApprovalState.Draft;
                     reservation.RequesterAliasId = CurrentPersonAliasId;
 
-                    if ( PageParameter( "ForeignKey" ).IsNotNullOrWhiteSpace() )
+                    if ( PageParameter( PageParameterKey.ForeignKey ).IsNotNullOrWhiteSpace() )
                     {
-                        reservation.ForeignKey = PageParameter( "ForeignKey" );
+                        reservation.ForeignKey = PageParameter( PageParameterKey.ForeignKey );
                     }
 
-                    if ( PageParameter( "ForeignId" ).AsInteger() != 0 )
+                    if ( PageParameter( PageParameterKey.ForeignId ).AsInteger() != 0 )
                     {
-                        reservation.ForeignId = PageParameter( "ForeignId" ).AsInteger();
+                        reservation.ForeignId = PageParameter( PageParameterKey.ForeignId ).AsInteger();
                     }
 
-                    if ( PageParameter( "ForeignGuid" ).AsGuidOrNull() != null )
+                    if ( PageParameter( PageParameterKey.ForeignGuid ).AsGuidOrNull() != null )
                     {
-                        reservation.ForeignGuid = PageParameter( "ForeignGuid" ).AsGuid();
+                        reservation.ForeignGuid = PageParameter( PageParameterKey.ForeignGuid ).AsGuid();
                     }
 
-                    changes.Add( new History.HistoryChange( History.HistoryVerb.Add, History.HistoryChangeType.Record, "Reservation" ) );
                 }
                 else
                 {
                     var uiLocations = LocationsState.Select( l => l.Guid );
                     foreach ( var reservationLocation in reservation.ReservationLocations.Where( l => !uiLocations.Contains( l.Guid ) ).ToList() )
                     {
-                        changes.Add( new History.HistoryChange( History.HistoryVerb.Delete, History.HistoryChangeType.Property, String.Format( "[Location] {0}", reservationLocation.Location.Name ) ) );
                         reservation.ReservationLocations.Remove( reservationLocation );
                         reservationLocationService.Delete( reservationLocation );
                     }
@@ -450,7 +496,6 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     var uiResources = ResourcesState.Select( l => l.Guid );
                     foreach ( var reservationResource in reservation.ReservationResources.Where( l => !uiResources.Contains( l.Guid ) ).ToList() )
                     {
-                        changes.Add( new History.HistoryChange( History.HistoryVerb.Delete, History.HistoryChangeType.Property, String.Format( "[Resource] {0}", reservationResource.Resource.Name ) ) );
                         reservation.ReservationResources.Remove( reservationResource );
                         reservationResourceService.Delete( reservationResource );
                     }
@@ -459,13 +504,13 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     var uiDoorLockSchedules = DoorLockSchedulesState.Select( l => l.Guid );
                     foreach ( var reservationDoorLockSchedule in reservation.ReservationDoorLockSchedules.Where( l => !uiDoorLockSchedules.Contains( l.Guid ) ).ToList() )
                     {
-                        changes.Add( new History.HistoryChange( History.HistoryVerb.Delete, History.HistoryChangeType.Property, String.Format( "[Door Lock Schedule] {0} - {1}", reservationDoorLockSchedule.StartTimeOffset, reservationDoorLockSchedule.EndTimeOffset ) ) );
                         reservation.ReservationDoorLockSchedules.Remove( reservationDoorLockSchedule );
                         reservationDoorLockScheduleService.Delete( reservationDoorLockSchedule );
                     }
                 }
 
-                Reservation oldReservation = BuildOldReservation( resourceService, locationService, reservationService, reservation );
+                var changeTracking = new ReservationChangeTrackingHelper( rockContext );
+                Reservation oldReservation = changeTracking.BuildOldReservation( reservation );
 
                 var reservationType = new ReservationTypeService( rockContext ).Get( ReservationType.Id );
                 reservation.ReservationType = reservationType;
@@ -577,38 +622,11 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     if ( newSchedule.iCalendarContent != oldIcalContent )
                     {
                         reservation.Schedule = newSchedule;
-                        History.EvaluateChange( changes, "Schedule", oldReservation.GetFriendlyReservationScheduleText(), reservation.GetFriendlyReservationScheduleText() );
                     }
                 }
 
-                CampusCache oldCampus = null;
-                if ( reservation.CampusId.HasValue )
-                {
-                    oldCampus = CampusCache.Get( reservation.CampusId.Value );
-                }
-
-                CampusCache newCampus = null;
-                if ( ddlCampus.SelectedValueAsId().HasValue )
-                {
-                    newCampus = CampusCache.Get( ddlCampus.SelectedValueAsId().Value );
-                }
-
-                History.EvaluateChange( changes, "Campus", oldCampus != null ? oldCampus.Name : "None", newCampus != null ? newCampus.Name : "None" );
                 reservation.CampusId = ddlCampus.SelectedValueAsId();
 
-                ReservationMinistry oldMinistry = null;
-                if ( reservation.ReservationMinistryId.HasValue )
-                {
-                    oldMinistry = reservationMinistryService.Get( reservation.ReservationMinistryId.Value );
-                }
-
-                ReservationMinistry newMinistry = null;
-                if ( ddlMinistry.SelectedValueAsId().HasValue )
-                {
-                    newMinistry = reservationMinistryService.Get( ddlMinistry.SelectedValueAsId().Value );
-                }
-
-                History.EvaluateChange( changes, "Ministry", oldMinistry != null ? oldMinistry.Name : "None", newMinistry != null ? newMinistry.Name : "None" );
                 reservation.ReservationMinistryId = ddlMinistry.SelectedValueAsId();
 
                 int? orphanedPhotoId = null;
@@ -616,68 +634,28 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 {
                     orphanedPhotoId = reservation.SetupPhotoId;
                     reservation.SetupPhotoId = fuSetupPhoto.BinaryFileId;
-
-                    if ( orphanedPhotoId.HasValue )
-                    {
-                        if ( reservation.SetupPhotoId.HasValue )
-                        {
-                            changes.Add( new History.HistoryChange( History.HistoryVerb.Modify, History.HistoryChangeType.Property, "setup photo." ) );
-                        }
-                        else
-                        {
-                            changes.Add( new History.HistoryChange( History.HistoryVerb.Delete, History.HistoryChangeType.Property, "setup photo." ) );
-                        }
-                    }
-                    else if ( reservation.SetupPhotoId.HasValue )
-                    {
-                        changes.Add( new History.HistoryChange( History.HistoryVerb.Add, History.HistoryChangeType.Property, "setup photo." ) );
-                    }
                 }
 
-                History.EvaluateChange( changes, "Note", reservation.Note, rtbNote.Text );
                 reservation.Note = rtbNote.Text;
 
-                History.EvaluateChange( changes, "Name", reservation.Name, rtbName.Text );
                 reservation.Name = rtbName.Text;
 
-                History.EvaluateChange( changes, "Number Attending", reservation.NumberAttending.ToString(), nbAttending.Text );
                 reservation.NumberAttending = nbAttending.Text.AsInteger();
 
-                History.EvaluateChange( changes, "Setup Time", reservation.SetupTime.ToString(), nbSetupTime.Text );
                 reservation.SetupTime = nbSetupTime.Text.AsInteger();
 
-                History.EvaluateChange( changes, "Cleanup Time", reservation.CleanupTime.ToString(), nbCleanupTime.Text );
                 reservation.CleanupTime = nbCleanupTime.Text.AsInteger();
 
-                if ( !reservation.EventContactPersonAliasId.Equals( ppEventContact.PersonAliasId ) )
-                {
-                    string prevPerson = ( reservation.EventContactPersonAlias != null && reservation.EventContactPersonAlias.Person != null ) ?
-                        reservation.EventContactPersonAlias.Person.FullName : string.Empty;
-                    string newPerson = ppEventContact.PersonName;
-                    History.EvaluateChange( changes, "Event Contact", prevPerson, newPerson );
-                }
                 reservation.EventContactPersonAliasId = ppEventContact.PersonAliasId;
 
-                History.EvaluateChange( changes, "Event Contact Phone Number", reservation.EventContactPhone, PhoneNumber.FormattedNumber( PhoneNumber.DefaultCountryCode(), pnEventContactPhone.Number ) );
                 reservation.EventContactPhone = PhoneNumber.FormattedNumber( PhoneNumber.DefaultCountryCode(), pnEventContactPhone.Number );
 
-                History.EvaluateChange( changes, "Event Contact Email", reservation.EventContactEmail, tbEventContactEmail.Text );
                 reservation.EventContactEmail = tbEventContactEmail.Text;
-
-                if ( !reservation.AdministrativeContactPersonAliasId.Equals( ppAdministrativeContact.PersonAliasId ) )
-                {
-                    string prevPerson = ( reservation.AdministrativeContactPersonAlias != null && reservation.AdministrativeContactPersonAlias.Person != null ) ?
-                        reservation.AdministrativeContactPersonAlias.Person.FullName : string.Empty;
-                    string newPerson = ppAdministrativeContact.PersonName;
-                    History.EvaluateChange( changes, "Administrative Contact", prevPerson, newPerson );
-                }
 
                 reservation.AdministrativeContactPersonAliasId = ppAdministrativeContact.PersonAliasId;
 
-                History.EvaluateChange( changes, "Administrative Contact Phone Number", reservation.AdministrativeContactPhone, PhoneNumber.FormattedNumber( PhoneNumber.DefaultCountryCode(), pnAdministrativeContactPhone.Number ) );
                 reservation.AdministrativeContactPhone = PhoneNumber.FormattedNumber( PhoneNumber.DefaultCountryCode(), pnAdministrativeContactPhone.Number );
 
-                History.EvaluateChange( changes, "Administrative Contact Email", reservation.AdministrativeContactEmail, tbAdministrativeContactEmail.Text );
                 reservation.AdministrativeContactEmail = tbAdministrativeContactEmail.Text;
 
                 reservation.LoadAttributes( rockContext );
@@ -730,9 +708,11 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     return;
                 }
 
-                changes = EvaluateLocationAndResourceChanges( changes, oldReservation, reservation );
-
-                History.EvaluateChange( changes, "Approval State", oldReservation.ApprovalState.ToString(), reservation.ApprovalState.ToString() );
+                var attributeChanges = changeTracking.BuildAttributeChanges( oldReservation, reservation );
+                if ( attributeChanges.Any() )
+                {
+                    reservation.ModifiedDateTime = RockDateTime.Now;
+                }
 
                 if ( reservation.ApprovalState == ReservationApprovalState.Approved && oldReservation.ApprovalState != ReservationApprovalState.Approved )
                 {
@@ -759,6 +739,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     }
 
                     reservation.SaveAttributeValues( rockContext );
+                    changeTracking.SaveHistory( reservation.Id, attributeChanges, reservation.ModifiedByPersonAliasId, rockContext.SourceOfChange );
 
                     saveSuccess = true;
                 } );
@@ -767,16 +748,6 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 {
                     // ..."need to fetch the item using a new service if you need the updated property as a fully hydrated entity"
                     reservation = new ReservationService( new RockContext() ).Get( reservation.Guid );
-
-                    if ( changes.Any() )
-                    {
-                        HistoryService.SaveChanges(
-                            rockContext,
-                            typeof( Reservation ),
-                            com.bemaservices.RoomManagement.SystemGuid.Category.HISTORY_RESERVATION_CHANGES.AsGuid(),
-                            reservation.Id,
-                            changes );
-                    }
 
                     BinaryFileService binaryFileService = new BinaryFileService( rockContext );
                     if ( orphanedPhotoId.HasValue )
@@ -895,7 +866,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
         protected void btnDelete_OnClick( object sender, EventArgs e )
         {
-            if ( PageParameter( "ReservationId" ).AsIntegerOrNull() != null )
+            if ( PageParameter( PageParameterKey.ReservationId ).AsIntegerOrNull() != null )
             {
                 RockContext rockContext = new RockContext();
                 ReservationService reservationService = new ReservationService( rockContext );
@@ -994,7 +965,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the Click event of the btnOverride control.
+        /// Overrides the reservation to Approved; the save hook records history and queues matching workflows.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="EventArgs"/> instance containing the event data.</param>
@@ -1007,10 +978,8 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 var reservation = reservationService.Get( hfReservationId.ValueAsInt() );
                 if ( reservation != null )
                 {
-                    Reservation oldReservation = BuildOldReservation( new ResourceService( rockContext ), new LocationService( rockContext ), reservationService, reservation );
-
                     reservation.ApprovalState = ReservationApprovalState.Approved;
-                    SaveReservationChanges( rockContext, reservation, oldReservation );
+                    rockContext.SaveChanges();
                 }
 
                 ShowDetail( hfReservationId.ValueAsInt() );
@@ -1018,7 +987,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the Click event of the btnDeny control.
+        /// Denies the reservation through the shared save-hook history and workflow path.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
@@ -1031,10 +1000,8 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 var reservation = reservationService.Get( hfReservationId.ValueAsInt() );
                 if ( reservation != null )
                 {
-                    Reservation oldReservation = BuildOldReservation( new ResourceService( rockContext ), new LocationService( rockContext ), reservationService, reservation );
-
                     reservation.ApprovalState = ReservationApprovalState.Denied;
-                    SaveReservationChanges( rockContext, reservation, oldReservation );
+                    rockContext.SaveChanges();
                 }
 
                 ShowDetail( hfReservationId.ValueAsInt() );
@@ -1042,7 +1009,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the Click event of the btnApprove control.
+        /// Advances the reservation's approval stage after conflict checks, leaving history capture to the save hook.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
@@ -1061,8 +1028,6 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     {
                         return;
                     }
-
-                    Reservation oldReservation = BuildOldReservation( new ResourceService( rockContext ), new LocationService( rockContext ), reservationService, reservation );
 
                     var changesNeeded = reservationService.AreLocationOrResourceChangesNeeded( reservation );
                     if ( changesNeeded )
@@ -1085,7 +1050,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                         }
                     }
 
-                    SaveReservationChanges( rockContext, reservation, oldReservation );
+                    rockContext.SaveChanges();
                 }
 
                 ShowDetail( hfReservationId.ValueAsInt() );
@@ -1093,7 +1058,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the Click event of the btnRequestChanges control.
+        /// Marks the reservation as needing changes after conflict checks and saves through the shared history path.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
@@ -1112,11 +1077,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                         return;
                     }
 
-                    Reservation oldReservation = BuildOldReservation( new ResourceService( rockContext ), new LocationService( rockContext ), reservationService, reservation );
-
                     reservation.ApprovalState = ReservationApprovalState.ChangesNeeded;
 
-                    SaveReservationChanges( rockContext, reservation, oldReservation );
+                    rockContext.SaveChanges();
                 }
 
                 ShowDetail( hfReservationId.ValueAsInt() );
@@ -1124,7 +1087,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the Click event of the btnSubmit control.
+        /// Submits the reservation for initial approval or required changes; the save hook records the resulting transition.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
@@ -1144,8 +1107,6 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                         return;
                     }
 
-                    Reservation oldReservation = BuildOldReservation( new ResourceService( rockContext ), new LocationService( rockContext ), reservationService, reservation );
-
                     var changesNeeded = reservationService.AreLocationOrResourceChangesNeeded( reservation );
                     if ( changesNeeded )
                     {
@@ -1156,7 +1117,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                         reservation.ApprovalState = ReservationApprovalState.PendingInitialApproval;
                     }
 
-                    SaveReservationChanges( rockContext, reservation, oldReservation );
+                    rockContext.SaveChanges();
                 }
 
                 ShowDetail( hfReservationId.ValueAsInt() );
@@ -1164,7 +1125,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the Click event of the btnCancelReservation control.
+        /// Cancels the reservation through the shared save-hook history and workflow path.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
@@ -1177,11 +1138,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 var reservation = reservationService.Get( hfReservationId.ValueAsInt() );
                 if ( reservation != null )
                 {
-                    Reservation oldReservation = BuildOldReservation( new ResourceService( rockContext ), new LocationService( rockContext ), reservationService, reservation );
-
                     reservation.ApprovalState = ReservationApprovalState.Cancelled;
 
-                    SaveReservationChanges( rockContext, reservation, oldReservation );
+                    rockContext.SaveChanges();
                 }
 
                 ShowDetail( hfReservationId.ValueAsInt() );
@@ -1231,7 +1190,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
         protected void hfApprovalState_ValueChanged( object sender, EventArgs e )
         {
-            if ( PageParameter( "ReservationId" ).AsIntegerOrNull() != null )
+            if ( PageParameter( PageParameterKey.ReservationId ).AsIntegerOrNull() != null )
             {
                 var reservation = new ReservationService( new RockContext() ).Get( hfReservationId.ValueAsInt() );
                 if ( reservation != null )
@@ -1276,7 +1235,16 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 {
                     var reservation = new ReservationService( rockContext ).Get( hfReservationId.ValueAsInt() );
                     var reservationWorkflowTrigger = new ReservationWorkflowTriggerService( rockContext ).Get( e.CommandArgument.ToString().AsInteger() );
-                    if ( reservation != null && reservationWorkflowTrigger != null && reservationWorkflowTrigger.WorkflowType.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
+
+                    // Only launch what the button list offers: a manual trigger of this reservation's type whose workflow type
+                    // still exists and is viewable (the trigger id comes back from the browser, so check it here too)
+                    var canLaunch = reservation != null &&
+                        reservationWorkflowTrigger != null &&
+                        reservationWorkflowTrigger.ReservationTypeId == reservation.ReservationTypeId &&
+                        reservationWorkflowTrigger.TriggerType == com.bemaservices.RoomManagement.Model.ReservationWorkflowTriggerType.Manual &&
+                        reservationWorkflowTrigger.WorkflowType != null &&
+                        reservationWorkflowTrigger.WorkflowType.IsAuthorized( Authorization.VIEW, CurrentPerson );
+                    if ( canLaunch )
                     {
                         LaunchWorkflow( rockContext, reservation, reservationWorkflowTrigger );
                     }
@@ -1445,7 +1413,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the ApproveClick event of the gResources control.
+        /// Approves a reservation resource.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="RowEventArgs" /> instance containing the event data.</param>
@@ -1457,19 +1425,14 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             {
                 using ( var rockContext = new RockContext() )
                 {
-                    var changes = new History.HistoryChangeList();
                     var reservationService = new ReservationService( rockContext );
                     var reservationResourceService = new ReservationResourceService( rockContext );
-                    var resourceService = new ResourceService( rockContext );
-                    var locationService = new LocationService( rockContext );
 
                     var reservationResource = reservationResourceService.Queryable().FirstOrDefault( r => r.Guid.Equals( ( Guid ) e.RowKeyValue ) );
                     if ( reservationResource != null )
                     {
                         failure = false;
-
                         var reservation = reservationResource.Reservation;
-                        Reservation oldReservation = BuildOldReservation( resourceService, locationService, reservationService, reservation );
 
                         reservationResource.ApprovalState = ReservationResourceApprovalState.Approved;
                         if ( reservationService.AreAllLocationsAndResourcesApproved( reservation ) )
@@ -1479,22 +1442,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                             reservation.ApprovalState = ReservationApprovalState.PendingFinalApproval;
                         }
 
-                        changes = EvaluateLocationAndResourceChanges( changes, oldReservation, reservation );
-                        History.EvaluateChange( changes, "Approval State", oldReservation.ApprovalState.ToString(), reservation.ApprovalState.ToString() );
-
                         rockContext.SaveChanges();
-
-                        // ..."need to fetch the item using a new service if you need the updated property as a fully hydrated entity"
-                        reservation = new ReservationService( new RockContext() ).Get( reservation.Guid );
-                        if ( changes.Any() )
-                        {
-                            HistoryService.SaveChanges(
-                                rockContext,
-                                typeof( Reservation ),
-                                com.bemaservices.RoomManagement.SystemGuid.Category.HISTORY_RESERVATION_CHANGES.AsGuid(),
-                                reservation.Id,
-                                changes );
-                        }
                     }
 
                     ShowDetail( hfReservationId.ValueAsInt() );
@@ -1508,7 +1456,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the DenyClick event of the gResources control.
+        /// Denies a reservation resource.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="RowEventArgs" /> instance containing the event data.</param>
@@ -1520,38 +1468,19 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             {
                 using ( var rockContext = new RockContext() )
                 {
-                    var changes = new History.HistoryChangeList();
                     var reservationService = new ReservationService( rockContext );
                     var reservationResourceService = new ReservationResourceService( rockContext );
-                    var resourceService = new ResourceService( rockContext );
-                    var locationService = new LocationService( rockContext );
 
                     var reservationResource = reservationResourceService.Queryable().FirstOrDefault( r => r.Guid.Equals( ( Guid ) e.RowKeyValue ) );
                     if ( reservationResource != null )
                     {
                         failure = false;
                         var reservation = reservationResource.Reservation;
-                        Reservation oldReservation = BuildOldReservation( resourceService, locationService, reservationService, reservation );
 
                         reservationResource.ApprovalState = ReservationResourceApprovalState.Denied;
                         reservation.ApprovalState = ReservationApprovalState.ChangesNeeded;
 
-                        changes = EvaluateLocationAndResourceChanges( changes, oldReservation, reservation );
-                        History.EvaluateChange( changes, "Approval State", oldReservation.ApprovalState.ToString(), reservation.ApprovalState.ToString() );
-
                         rockContext.SaveChanges();
-
-                        // ..."need to fetch the item using a new service if you need the updated property as a fully hydrated entity"
-                        reservation = new ReservationService( new RockContext() ).Get( reservation.Guid );
-                        if ( changes.Any() )
-                        {
-                            HistoryService.SaveChanges(
-                                rockContext,
-                                typeof( Reservation ),
-                                com.bemaservices.RoomManagement.SystemGuid.Category.HISTORY_RESERVATION_CHANGES.AsGuid(),
-                                reservation.Id,
-                                changes );
-                        }
                     }
 
                     ShowDetail( hfReservationId.ValueAsInt() );
@@ -1832,7 +1761,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the ApproveClick event of the gLocations control.
+        /// Approves a reservation location.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="RowEventArgs" /> instance containing the event data.</param>
@@ -1844,18 +1773,14 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             {
                 using ( var rockContext = new RockContext() )
                 {
-                    var changes = new History.HistoryChangeList();
                     var reservationService = new ReservationService( rockContext );
                     var reservationLocationService = new ReservationLocationService( rockContext );
-                    var resourceService = new ResourceService( rockContext );
-                    var locationService = new LocationService( rockContext );
 
                     var reservationLocation = reservationLocationService.Queryable().FirstOrDefault( r => r.Guid.Equals( ( Guid ) e.RowKeyValue ) );
                     if ( reservationLocation != null )
                     {
                         failure = false;
                         var reservation = reservationLocation.Reservation;
-                        Reservation oldReservation = BuildOldReservation( resourceService, locationService, reservationService, reservation );
 
                         reservationLocation.ApprovalState = ReservationLocationApprovalState.Approved;
                         if ( reservationService.AreAllLocationsAndResourcesApproved( reservation ) )
@@ -1865,22 +1790,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                             reservation.ApprovalState = ReservationApprovalState.PendingFinalApproval;
                         }
 
-                        changes = EvaluateLocationAndResourceChanges( changes, oldReservation, reservation );
-                        History.EvaluateChange( changes, "Approval State", oldReservation.ApprovalState.ToString(), reservation.ApprovalState.ToString() );
-
                         rockContext.SaveChanges();
-
-                        // ..."need to fetch the item using a new service if you need the updated property as a fully hydrated entity"
-                        reservation = new ReservationService( new RockContext() ).Get( reservation.Guid );
-                        if ( changes.Any() )
-                        {
-                            HistoryService.SaveChanges(
-                                rockContext,
-                                typeof( Reservation ),
-                                com.bemaservices.RoomManagement.SystemGuid.Category.HISTORY_RESERVATION_CHANGES.AsGuid(),
-                                reservation.Id,
-                                changes );
-                        }
                     }
 
                     ShowDetail( hfReservationId.ValueAsInt() );
@@ -1894,7 +1804,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the DenyClick event of the gLocations control.
+        /// Denies a reservation location.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="RowEventArgs" /> instance containing the event data.</param>
@@ -1906,38 +1816,19 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             {
                 using ( var rockContext = new RockContext() )
                 {
-                    var changes = new History.HistoryChangeList();
                     var reservationService = new ReservationService( rockContext );
                     var reservationLocationService = new ReservationLocationService( rockContext );
-                    var resourceService = new ResourceService( rockContext );
-                    var locationService = new LocationService( rockContext );
 
                     var reservationLocation = reservationLocationService.Queryable().FirstOrDefault( r => r.Guid.Equals( ( Guid ) e.RowKeyValue ) );
                     if ( reservationLocation != null )
                     {
                         failure = false;
                         var reservation = reservationLocation.Reservation;
-                        Reservation oldReservation = BuildOldReservation( resourceService, locationService, reservationService, reservation );
 
                         reservationLocation.ApprovalState = ReservationLocationApprovalState.Denied;
                         reservation.ApprovalState = ReservationApprovalState.ChangesNeeded;
 
-                        changes = EvaluateLocationAndResourceChanges( changes, oldReservation, reservation );
-                        History.EvaluateChange( changes, "Approval State", oldReservation.ApprovalState.ToString(), reservation.ApprovalState.ToString() );
-
                         rockContext.SaveChanges();
-
-                        // ..."need to fetch the item using a new service if you need the updated property as a fully hydrated entity"
-                        reservation = new ReservationService( new RockContext() ).Get( reservation.Guid );
-                        if ( changes.Any() )
-                        {
-                            HistoryService.SaveChanges(
-                                rockContext,
-                                typeof( Reservation ),
-                                com.bemaservices.RoomManagement.SystemGuid.Category.HISTORY_RESERVATION_CHANGES.AsGuid(),
-                                reservation.Id,
-                                changes );
-                        }
                     }
 
                     ShowDetail( hfReservationId.ValueAsInt() );
@@ -1951,7 +1842,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the RowDataBound event of the gViewLocations control.
+        /// Binds location approval controls and limits the layout file thumbnail to 150 pixels in the browser.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="GridViewRowEventArgs" /> instance containing the event data.</param>
@@ -1984,9 +1875,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 var lLayoutPhoto = e.Row.FindControl( "lLayoutPhoto" ) as Literal;
                 if ( reservationLocation.LocationLayout != null && reservationLocation.LocationLayout.LayoutPhotoId.HasValue )
                 {
-                    string imgTag = string.Format( "<img src='{0}GetImage.ashx?guid={1}&maxwidth=150&maxheight=150'/>", VirtualPathUtility.ToAbsolute( "~/" ), reservationLocation.LocationLayout.LayoutPhoto.Guid );
+                    string imgTag = string.Format( "<img src='{0}GetFile.ashx?guid={1}' style='max-width:150px; max-height:150px; width:auto; height:auto;' />", VirtualPathUtility.ToAbsolute( "~/" ), reservationLocation.LocationLayout.LayoutPhoto.Guid );
 
-                    string imgUrl = string.Format( "~/GetImage.ashx?guid={0}", reservationLocation.LocationLayout.LayoutPhoto.Guid );
+                    string imgUrl = string.Format( "~/GetFile.ashx?guid={0}", reservationLocation.LocationLayout.LayoutPhoto.Guid );
                     if ( System.Web.HttpContext.Current != null )
                     {
                         imgUrl = VirtualPathUtility.ToAbsolute( imgUrl );
@@ -2033,7 +1924,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Handles the RowDataBound event of the gLocationLayouts control.
+        /// Binds the layout picker row and limits its file thumbnail to 100 pixels high in the browser.
         /// </summary>
         /// <param name="sender">The source of the event.</param>
         /// <param name="e">The <see cref="GridViewRowEventArgs" /> instance containing the event data.</param>
@@ -2076,7 +1967,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     Literal lPhoto = e.Row.FindControl( "lPhoto" ) as Literal;
                     if ( lPhoto != null )
                     {
-                        lPhoto.Text = String.Format( "<img src='/GetImage.ashx?guid={0}' height='100 />'", locationLayout.LayoutPhoto.Guid );
+                        lPhoto.Text = String.Format( "<img src='/GetFile.ashx?guid={0}' style='max-height:100px; width:auto; height:auto;' />", locationLayout.LayoutPhoto.Guid );
                     }
                 }
             }
@@ -2090,21 +1981,27 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         protected void rbSelected_CheckedChanged( object sender, EventArgs e )
         {
             //Clear the existing selected row 
-            foreach ( GridViewRow oldrow in gLocationLayouts.Rows )
+            foreach ( GridViewRow layoutRow in gLocationLayouts.Rows )
             {
-                ( ( RadioButton ) oldrow.FindControl( "rbSelected" ) ).Checked = false;
+                ( ( RadioButton ) layoutRow.FindControl( "rbSelected" ) ).Checked = false;
             }
 
             //Set the new selected row
-            RadioButton rb = ( RadioButton ) sender;
-            GridViewRow row = ( GridViewRow ) rb.NamingContainer;
-            ( ( RadioButton ) row.FindControl( "rbSelected" ) ).Checked = true;
+            RadioButton selectedRadioButton = ( RadioButton ) sender;
+            GridViewRow selectedRow = ( GridViewRow ) selectedRadioButton.NamingContainer;
+            ( ( RadioButton ) selectedRow.FindControl( "rbSelected" ) ).Checked = true;
         }
 
         #endregion
 
         #region ReservationDoorLockSchedule Events
 
+        /// <summary>
+        /// Saves the door lock schedule from the dialog into the reservation's pending schedules and closes the dialog,
+        /// unless the times are invalid, in which case the dialog stays open showing the problem.
+        /// </summary>
+        /// <param name="sender">The source of the event.</param>
+        /// <param name="e">The event data.</param>
         protected void dlgReservationDoorLockSchedule_SaveClick( object sender, EventArgs e )
         {
             var validDoorLock = SaveReservationDoorLockSchedule();
@@ -2115,12 +2012,22 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             }
         }
 
+        /// <summary>
+        /// Saves the door lock schedule from the dialog, then reopens the dialog empty to add another.
+        /// </summary>
+        /// <param name="sender">The source of the event.</param>
+        /// <param name="e">The event data.</param>
         protected void dlgReservationDoorLockSchedule_SaveThenAddClick( object sender, EventArgs e )
         {
             SaveReservationDoorLockSchedule();
             gDoorLockSchedules_ShowEdit( Guid.Empty );
         }
 
+        /// <summary>
+        /// Removes a door lock schedule from the reservation's pending schedules. Nothing is deleted until the reservation is saved.
+        /// </summary>
+        /// <param name="sender">The source of the event.</param>
+        /// <param name="e">The row event data; its key is the door lock schedule's Guid.</param>
         protected void gDoorLockSchedules_Delete( object sender, RowEventArgs e )
         {
             nbError.Visible = false;
@@ -2129,17 +2036,33 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             RemoveDoorLockSchedule( rowGuid );
         }
 
+        /// <summary>
+        /// Rebinds the door lock schedules grid, for example after sorting.
+        /// </summary>
+        /// <param name="sender">The source of the event.</param>
+        /// <param name="e">The event data.</param>
         private void gDoorLockSchedules_GridRebind( object sender, EventArgs e )
         {
             BindReservationDoorLockSchedulesGrid();
         }
 
+        /// <summary>
+        /// Opens the door lock schedule dialog for the selected schedule.
+        /// </summary>
+        /// <param name="sender">The source of the event.</param>
+        /// <param name="e">The row event data; its key is the door lock schedule's Guid.</param>
         protected void gDoorLockSchedules_Edit( object sender, RowEventArgs e )
         {
             Guid reservationDoorLockScheduleGuid = ( Guid ) e.RowKeyValue;
             gDoorLockSchedules_ShowEdit( reservationDoorLockScheduleGuid );
         }
 
+        /// <summary>
+        /// Opens the door lock schedule dialog. Offsets are stored in minutes from the reservation's first start, so they're
+        /// shown here as a day offset and a time of day; a new schedule starts at the reservation's start time. Without a
+        /// reservation schedule there's nothing to offset from, so the dialog only asks for one.
+        /// </summary>
+        /// <param name="reservationDoorLockScheduleGuid">The schedule to edit, or <see cref="Guid.Empty" /> to add one.</param>
         protected void gDoorLockSchedules_ShowEdit( Guid reservationDoorLockScheduleGuid )
         {
             var schedule = ReservationService.BuildScheduleFromICalContent( sbSchedule.iCalendarContent );
@@ -2195,11 +2118,21 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             dlgReservationDoorLockSchedule.Show();
         }
 
+        /// <summary>
+        /// Opens the door lock schedule dialog to add a new schedule.
+        /// </summary>
+        /// <param name="sender">The source of the event.</param>
+        /// <param name="e">The event data.</param>
         private void gDoorLockSchedules_Add( object sender, EventArgs e )
         {
             gDoorLockSchedules_ShowEdit( Guid.Empty );
         }
 
+        /// <summary>
+        /// Shows an editable grid row's start and end times, worked out from the schedule currently in the editor.
+        /// </summary>
+        /// <param name="sender">The source of the event.</param>
+        /// <param name="e">The row data.</param>
         protected void gDoorLockSchedules_RowDataBound( object sender, GridViewRowEventArgs e )
         {
             var schedule = ReservationService.BuildScheduleFromICalContent( sbSchedule.iCalendarContent );
@@ -2207,19 +2140,23 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             BindDoorLockSchedulesRow( e.Row, reservationStartDateTime );
         }
 
+        /// <summary>
+        /// Shows a read-only grid row's start and end times, worked out from the saved reservation's schedule.
+        /// </summary>
+        /// <param name="sender">The source of the event.</param>
+        /// <param name="e">The row data.</param>
         protected void gViewDoorLockSchedules_RowDataBound( object sender, GridViewRowEventArgs e )
         {
-            using ( var rockContext = new RockContext() )
-            {
-                var reservation = new ReservationService( rockContext ).Get( hfReservationId.Value.AsInteger() );
-                var reservationStartDateTime = reservation.Schedule.FirstStartDateTime;
-                Literal lPhoto = e.Row.FindControl( "lPhoto" ) as Literal;
-                Literal lStartTime = e.Row.FindControl( "lStartTime" ) as Literal;
-                Literal lEndTime = e.Row.FindControl( "lEndTime" ) as Literal;
-                BindDoorLockSchedulesRow( e.Row, reservationStartDateTime );
-            }
+            // Uses the start worked out once in ShowReadonlyDetails rather than loading the reservation for every row
+            BindDoorLockSchedulesRow( e.Row, _viewReservationFirstStartDateTime );
         }
 
+        /// <summary>
+        /// Fills a door lock schedule row's start and end time literals by applying its offsets to the reservation's first
+        /// start, or shows "Schedule Required" when the reservation has no schedule yet.
+        /// </summary>
+        /// <param name="gridViewRow">The grid row being bound.</param>
+        /// <param name="reservationStartDateTime">The reservation's first start, or <c>null</c> without a schedule.</param>
         protected void BindDoorLockSchedulesRow( GridViewRow gridViewRow, DateTime? reservationStartDateTime )
         {
             var doorLockSchedule = gridViewRow.DataItem as ReservationDoorLockSchedule;
@@ -2242,6 +2179,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             }
         }
 
+        /// <summary>
+        /// Binds the reservation's pending door lock schedules to the edit grid, ordered by start offset.
+        /// </summary>
         private void BindReservationDoorLockSchedulesGrid()
         {
             Hydrate( DoorLockSchedulesState, new RockContext() );
@@ -2430,7 +2370,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Shows the readonly details.
+        /// Displays the reservation's read-only details with a browser-sized setup file thumbnail.
         /// </summary>
         /// <param name="reservation">The reservation.</param>
         /// <exception cref="System.NotImplementedException"></exception>
@@ -2462,9 +2402,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
 
             if ( reservation.SetupPhotoId.HasValue )
             {
-                string imgTag = string.Format( "<img src='{0}GetImage.ashx?guid={1}&maxwidth=200&maxheight=200'/>", VirtualPathUtility.ToAbsolute( "~/" ), reservation.SetupPhoto.Guid );
+                string imgTag = string.Format( "<img src='{0}GetFile.ashx?guid={1}' style='max-width:200px; max-height:200px; width:auto; height:auto;' />", VirtualPathUtility.ToAbsolute( "~/" ), reservation.SetupPhoto.Guid );
 
-                string imgUrl = string.Format( "~/GetImage.ashx?guid={0}", reservation.SetupPhoto.Guid );
+                string imgUrl = string.Format( "~/GetFile.ashx?guid={0}", reservation.SetupPhoto.Guid );
                 if ( System.Web.HttpContext.Current != null )
                 {
                     imgUrl = VirtualPathUtility.ToAbsolute( imgUrl );
@@ -2549,6 +2489,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
 
             Hydrate( DoorLockSchedulesState, new RockContext() );
             divViewDoorLockSchedules.Visible = ReservationType.DisplayReservationDoorLockSchedules && DoorLockSchedulesState.Any();
+
+            // Every row's times are offsets from the reservation's first start, so work it out once for the whole grid
+            _viewReservationFirstStartDateTime = reservation.Schedule?.FirstStartDateTime;
             gViewDoorLockSchedules.EntityTypeId = EntityTypeCache.Get<com.bemaservices.RoomManagement.Model.ReservationDoorLockSchedule>().Id;
             gViewDoorLockSchedules.SetLinqDataSource( DoorLockSchedulesState.AsQueryable().OrderBy( r => r.StartTimeOffset ).ThenBy( r => r.EndTimeOffset ) );
             gViewDoorLockSchedules.DataBind();
@@ -2563,19 +2506,14 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                     .OrderBy( w => w.WorkflowType.Name )
                     .Distinct();
 
-                var authorizedWorkflows = new List<ReservationWorkflowTrigger>();
-                foreach ( var manualWorkflow in manualWorkflows )
-                {
-                    if ( manualWorkflow.WorkflowType.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
-                    {
-                        authorizedWorkflows.Add( manualWorkflow );
-                    }
-                }
+                var authorizedWorkflows = manualWorkflows
+                    .Where( w => w.WorkflowType.IsAuthorized( Authorization.VIEW, CurrentPerson ) )
+                    .ToList();
 
                 if ( authorizedWorkflows.Any() )
                 {
                     lblWorkflows.Visible = true;
-                    rptWorkflows.DataSource = authorizedWorkflows.ToList();
+                    rptWorkflows.DataSource = authorizedWorkflows;
                     rptWorkflows.DataBind();
                 }
                 else
@@ -2651,7 +2589,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 }
 
                 LoadAdditionalInfo( true, true, true, true );
-                wpAdditionalInfo.Expanded = GetAttributeValue( "IsAdditionalInfoExpanded" ).AsBoolean();
+                wpAdditionalInfo.Expanded = GetAttributeValue( AttributeKey.IsAdditionalInfoExpanded ).AsBoolean();
 
 
                 ddlCampus.Items.Clear();
@@ -2712,32 +2650,6 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 LoadPickers();
 
                 hfApprovalState.Value = reservation.ApprovalState.ConvertToString();
-            }
-        }
-
-        /// <summary>
-        /// Saves the reservation changes.
-        /// </summary>
-        /// <param name="rockContext">The rock context.</param>
-        /// <param name="reservation">The reservation.</param>
-        /// <param name="oldReservation">The old reservation.</param>
-        private void SaveReservationChanges( RockContext rockContext, Reservation reservation, Reservation oldReservation )
-        {
-            var changes = new History.HistoryChangeList();
-            changes = EvaluateLocationAndResourceChanges( changes, oldReservation, reservation );
-            History.EvaluateChange( changes, "Approval State", oldReservation.ApprovalState.ToString(), reservation.ApprovalState.ToString() );
-
-            rockContext.SaveChanges();
-            // ..."need to fetch the item using a new service if you need the updated property as a fully hydrated entity"
-            var newReservation = new ReservationService( new RockContext() ).Get( reservation.Guid );
-            if ( changes.Any() )
-            {
-                HistoryService.SaveChanges(
-                    rockContext,
-                    typeof( Reservation ),
-                    com.bemaservices.RoomManagement.SystemGuid.Category.HISTORY_RESERVATION_CHANGES.AsGuid(),
-                    newReservation.Id,
-                    changes );
             }
         }
 
@@ -2859,7 +2771,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         private void BuildReservationQuestions( bool isEditMode, bool resetControls )
         {
             Reservation reservation = null;
-            int? reservationId = PageParameter( "ReservationId" ).AsIntegerOrNull();
+            int? reservationId = PageParameter( PageParameterKey.ReservationId ).AsIntegerOrNull();
             if ( reservationId.HasValue )
             {
                 reservation = new ReservationService( new RockContext() ).Get( reservationId.Value );
@@ -3014,7 +2926,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         protected void ReturnToParentPage()
         {
             Dictionary<string, string> dictionaryInfo = new Dictionary<string, string>();
-            dictionaryInfo.Add( "CalendarDate", PageParameter( "CalendarDate" ) );
+            dictionaryInfo.Add( "CalendarDate", PageParameter( PageParameterKey.CalendarDate ) );
             NavigateToParentPage( dictionaryInfo );
         }
 
@@ -3073,48 +2985,54 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             reservation = new Reservation { Id = 0 };
 
             var reservationTypeService = new ReservationTypeService( rockContext );
-            if ( PageParameter( "ReservationTypeId" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.ReservationTypeId ).AsInteger() != 0 )
             {
-                ReservationType = reservationTypeService.Get( PageParameter( "ReservationTypeId" ).AsInteger() );
+                ReservationType = reservationTypeService.Get( PageParameter( PageParameterKey.ReservationTypeId ).AsInteger() );
             }
 
             if ( ReservationType == null )
             {
-                var reservationTypes = reservationTypeService.Queryable().ToList();
-                var authorizedReservationTypes = reservationTypes.Where( m => m.IsActive ).Where( rt => rt.IsAuthorized( Authorization.EDIT, CurrentPerson ) ).ToList();
+                var authorizedReservationTypes = reservationTypeService
+                    .Queryable()
+                    .AsNoTracking()
+                    .Where( rt => rt.IsActive )
+                    .OrderBy( rt => rt.Name )
+                    .ToList()
+                    .Where( rt => rt.IsAuthorized( Authorization.EDIT, CurrentPerson ) )
+                    .ToList();
 
-                ReservationType = authorizedReservationTypes.OrderBy( m => m.Name ).FirstOrDefault();
+                ReservationType = authorizedReservationTypes.FirstOrDefault();
             }
 
             reservation.ReservationType = ReservationType;
 
-            if ( PageParameter( "Name" ).IsNotNullOrWhiteSpace() )
+            if ( PageParameter( PageParameterKey.Name ).IsNotNullOrWhiteSpace() )
             {
-                reservation.Name = PageParameter( "Name" );
+                reservation.Name = PageParameter( PageParameterKey.Name );
             }
 
-            if ( PageParameter( "ScheduleId" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.ScheduleId ).AsInteger() != 0 )
             {
-                var schedule = new ScheduleService( rockContext ).Get( PageParameter( "ScheduleId" ).AsInteger() );
+                var schedule = new ScheduleService( rockContext ).Get( PageParameter( PageParameterKey.ScheduleId ).AsInteger() );
                 if ( schedule != null )
                 {
                     reservation.Schedule = new Schedule { iCalendarContent = schedule.iCalendarContent };
                 }
             }
 
-            if ( PageParameter( "SetupTime" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.SetupTime ).AsInteger() != 0 )
             {
-                reservation.SetupTime = PageParameter( "SetupTime" ).AsInteger();
+                reservation.SetupTime = PageParameter( PageParameterKey.SetupTime ).AsInteger();
             }
 
-            if ( PageParameter( "CleanupTime" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.CleanupTime ).AsInteger() != 0 )
             {
-                reservation.CleanupTime = PageParameter( "CleanupTime" ).AsInteger();
+                reservation.CleanupTime = PageParameter( PageParameterKey.CleanupTime ).AsInteger();
             }
 
-            if ( PageParameter( "CampusId" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.CampusId ).AsInteger() != 0 )
             {
-                var campus = new CampusService( rockContext ).Get( PageParameter( "CampusId" ).AsInteger() );
+                var campus = new CampusService( rockContext ).Get( PageParameter( PageParameterKey.CampusId ).AsInteger() );
                 if ( campus != null )
                 {
                     reservation.Campus = campus;
@@ -3122,9 +3040,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 }
             }
 
-            if ( PageParameter( "MinistryId" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.MinistryId ).AsInteger() != 0 )
             {
-                var ministry = new ReservationMinistryService( rockContext ).Get( PageParameter( "MinistryId" ).AsInteger() );
+                var ministry = new ReservationMinistryService( rockContext ).Get( PageParameter( PageParameterKey.MinistryId ).AsInteger() );
                 if ( ministry != null && ReservationType != null && ReservationType.ReservationMinistries.Select( m => m.Id ).Contains( ministry.Id ) )
                 {
                     reservation.ReservationMinistry = ministry;
@@ -3132,14 +3050,14 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 }
             }
 
-            if ( PageParameter( "NumberAttending" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.NumberAttending ).AsInteger() != 0 )
             {
-                reservation.NumberAttending = PageParameter( "NumberAttending" ).AsInteger();
+                reservation.NumberAttending = PageParameter( PageParameterKey.NumberAttending ).AsInteger();
             }
 
-            if ( PageParameter( "PhotoId" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.PhotoId ).AsInteger() != 0 )
             {
-                var photo = new BinaryFileService( rockContext ).Get( PageParameter( "PhotoId" ).AsInteger() );
+                var photo = new BinaryFileService( rockContext ).Get( PageParameter( PageParameterKey.PhotoId ).AsInteger() );
                 if ( photo != null )
                 {
                     reservation.SetupPhoto = photo;
@@ -3148,9 +3066,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             }
 
             var configuredPhoneTypeId = reservation.ReservationType.ContactPhoneTypeValueId;
-            if ( PageParameter( "EventContactPersonAliasId" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.EventContactPersonAliasId ).AsInteger() != 0 )
             {
-                var eventContactPersonAlias = new PersonAliasService( rockContext ).Get( PageParameter( "EventContactPersonAliasId" ).AsInteger() );
+                var eventContactPersonAlias = new PersonAliasService( rockContext ).Get( PageParameter( PageParameterKey.EventContactPersonAliasId ).AsInteger() );
                 if ( eventContactPersonAlias != null )
                 {
                     reservation.EventContactPersonAlias = eventContactPersonAlias;
@@ -3164,9 +3082,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             }
 
             var adminContactPersonAlias = CurrentPersonAlias;
-            if ( PageParameter( "AdministrativeContactPersonAliasId" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.AdministrativeContactPersonAliasId ).AsInteger() != 0 )
             {
-                adminContactPersonAlias = new PersonAliasService( rockContext ).Get( PageParameter( "AdministrativeContactPersonAliasId" ).AsInteger() );
+                adminContactPersonAlias = new PersonAliasService( rockContext ).Get( PageParameter( PageParameterKey.AdministrativeContactPersonAliasId ).AsInteger() );
             }
 
             if ( adminContactPersonAlias != null )
@@ -3180,15 +3098,15 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                                 .FirstOrDefault();
             }
 
-            if ( PageParameter( "Note" ).IsNotNullOrWhiteSpace() )
+            if ( PageParameter( PageParameterKey.Note ).IsNotNullOrWhiteSpace() )
             {
-                reservation.Note = PageParameter( "Note" );
+                reservation.Note = PageParameter( PageParameterKey.Note );
             }
 
-            if ( PageParameter( "LocationId" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.LocationId ).AsInteger() != 0 )
             {
                 // set the campus based on the location that was passed in:
-                var location = new LocationService( new RockContext() ).Get( PageParameter( "LocationId" ).AsInteger() );
+                var location = new LocationService( new RockContext() ).Get( PageParameter( PageParameterKey.LocationId ).AsInteger() );
                 if ( location != null )
                 {
                     ReservationLocation reservationLocation = new ReservationLocation();
@@ -3202,7 +3120,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 }
             }
 
-            var locationIds = PageParameter( "LocationIds" ).SplitDelimitedValues().AsIntegerList();
+            var locationIds = PageParameter( PageParameterKey.LocationIds ).SplitDelimitedValues().AsIntegerList();
             foreach ( var locationId in locationIds )
             {
                 // set the campus based on the location that was passed in:
@@ -3220,10 +3138,10 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 }
             }
 
-            if ( PageParameter( "ResourceId" ).AsInteger() != 0 )
+            if ( PageParameter( PageParameterKey.ResourceId ).AsInteger() != 0 )
             {
                 // set the campus based on the resource that was passed in:
-                var resource = new ResourceService( new RockContext() ).Get( PageParameter( "ResourceId" ).AsInteger() );
+                var resource = new ResourceService( new RockContext() ).Get( PageParameter( PageParameterKey.ResourceId ).AsInteger() );
                 if ( resource != null )
                 {
                     ReservationResource reservationResource = new ReservationResource();
@@ -3238,7 +3156,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 }
             }
 
-            var resourceIds = PageParameter( "ResourceIds" ).SplitDelimitedValues().AsIntegerList();
+            var resourceIds = PageParameter( PageParameterKey.ResourceIds ).SplitDelimitedValues().AsIntegerList();
             foreach ( var resourceId in resourceIds )
             {
                 // set the campus based on the resource that was passed in:
@@ -3261,121 +3179,6 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
-        /// Builds the old reservation.
-        /// </summary>
-        /// <param name="resourceService">The resource service.</param>
-        /// <param name="locationService">The location service.</param>
-        /// <param name="reservationService">The reservation service.</param>
-        /// <param name="reservation">The reservation.</param>
-        /// <returns>Reservation.</returns>
-        private static Reservation BuildOldReservation( ResourceService resourceService, LocationService locationService, ReservationService reservationService, Reservation reservation )
-        {
-            var oldReservation = new Reservation();
-            oldReservation.Schedule = reservation.Schedule ?? new Schedule();
-            if ( reservation.Schedule != null )
-            {
-                oldReservation.Schedule.iCalendarContent = reservation.Schedule.iCalendarContent;
-            }
-            oldReservation.ApprovalState = reservation.ApprovalState;
-            oldReservation.ReservationLocations = new List<ReservationLocation>();
-            oldReservation.ReservationResources = new List<ReservationResource>();
-
-            foreach ( var reservationLocation in reservation.ReservationLocations )
-            {
-                ReservationLocation oldReservationLocation = new ReservationLocation();
-                oldReservation.ReservationLocations.Add( oldReservationLocation );
-                oldReservationLocation.CopyPropertiesFrom( reservationLocation );
-                oldReservationLocation.Reservation = reservationService.Get( oldReservation.Id );
-                oldReservationLocation.Location = locationService.Get( reservationLocation.LocationId );
-                oldReservationLocation.ReservationId = reservation.Id;
-            }
-
-            foreach ( var reservationResource in reservation.ReservationResources )
-            {
-                ReservationResource oldReservationResource = new ReservationResource();
-                oldReservation.ReservationResources.Add( oldReservationResource );
-                oldReservationResource.CopyPropertiesFrom( reservationResource as ReservationResource );
-                oldReservationResource.Reservation = reservationService.Get( oldReservation.Id );
-                oldReservationResource.Resource = resourceService.Get( oldReservationResource.ResourceId );
-                oldReservationResource.ReservationId = reservation.Id;
-            }
-
-            return oldReservation;
-        }
-
-        /// <summary>
-        /// Evaluates the location and resource changes.
-        /// </summary>
-        /// <param name="changes">The changes.</param>
-        /// <param name="oldReservation">The old reservation.</param>
-        /// <param name="reservation">The reservation.</param>
-        /// <returns>History.HistoryChangeList.</returns>
-        private History.HistoryChangeList EvaluateLocationAndResourceChanges( History.HistoryChangeList changes, Reservation oldReservation, Reservation reservation )
-        {
-            foreach ( var reservationLocation in reservation.ReservationLocations )
-            {
-                var oldReservationLocation = oldReservation.ReservationLocations.Where( rl => rl.Guid == reservationLocation.Guid ).FirstOrDefault();
-
-                if ( oldReservationLocation != null )
-                {
-                    History.EvaluateChange( changes, String.Format( "[Location] {0} Approval State", reservationLocation.Location.Name ), oldReservationLocation.ApprovalState.ToString(), reservationLocation.ApprovalState.ToString() );
-                    if ( reservationLocation.Attributes != null )
-                    {
-                        oldReservationLocation.LoadAttributes();
-                        foreach ( var attribute in reservationLocation.Attributes.Select( a => a.Value ) )
-                        {
-                            string originalValue = oldReservationLocation.AttributeValues.ContainsKey( attribute.Key ) ? oldReservationLocation.AttributeValues[attribute.Key].Value : string.Empty;
-                            string newValue = reservationLocation.AttributeValues.ContainsKey( attribute.Key ) ? reservationLocation.AttributeValues[attribute.Key].Value : string.Empty;
-                            if ( newValue != originalValue )
-                            {
-                                string originalFormattedValue = attribute.FieldType.Field.FormatValue( null, originalValue, attribute.QualifierValues, false );
-                                string newFormattedValue = attribute.FieldType.Field.FormatValue( null, newValue, attribute.QualifierValues, false );
-                                History.EvaluateChange( changes, String.Format( "([Location] {0}) {1}", reservationLocation.Location.Name, attribute.Name ), originalFormattedValue, newFormattedValue );
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    changes.Add( new History.HistoryChange( History.HistoryVerb.Add, History.HistoryChangeType.Property, String.Format( "[Location] {0}", reservationLocation.Location.Name ) ) );
-                }
-            }
-
-            foreach ( var reservationResource in reservation.ReservationResources )
-            {
-                var oldReservationResource = oldReservation.ReservationResources.Where( rl => rl.Guid == reservationResource.Guid ).FirstOrDefault();
-
-                if ( oldReservationResource != null )
-                {
-                    History.EvaluateChange( changes, String.Format( "[Resource] {0} Approval State", reservationResource.Resource.Name ), oldReservationResource.ApprovalState.ToString(), reservationResource.ApprovalState.ToString() );
-                    History.EvaluateChange( changes, String.Format( "[Resource] {0} Quantity", reservationResource.Resource.Name ), oldReservationResource.Quantity.ToString(), reservationResource.Quantity.ToString() );
-
-                    if ( reservationResource.Attributes != null )
-                    {
-                        oldReservationResource.LoadAttributes();
-                        foreach ( var attribute in reservationResource.Attributes.Select( a => a.Value ) )
-                        {
-                            string originalValue = oldReservationResource.AttributeValues.ContainsKey( attribute.Key ) ? oldReservationResource.AttributeValues[attribute.Key].Value : string.Empty;
-                            string newValue = reservationResource.AttributeValues.ContainsKey( attribute.Key ) ? reservationResource.AttributeValues[attribute.Key].Value : string.Empty;
-                            if ( newValue != originalValue )
-                            {
-                                string originalFormattedValue = attribute.FieldType.Field.FormatValue( null, originalValue, attribute.QualifierValues, false );
-                                string newFormattedValue = attribute.FieldType.Field.FormatValue( null, newValue, attribute.QualifierValues, false );
-                                History.EvaluateChange( changes, String.Format( "([Resource] {0}) {1}", reservationResource.Resource.Name, attribute.Name ), originalFormattedValue, newFormattedValue );
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    changes.Add( new History.HistoryChange( History.HistoryVerb.Add, History.HistoryChangeType.Property, String.Format( "[Resource] {0} {1}", reservationResource.Quantity, reservationResource.Resource.Name ) ) );
-                }
-            }
-
-            return changes;
-        }
-
-        /// <summary>
         /// Launches the workflow.
         /// </summary>
         /// <param name="rockContext">The rock context.</param>
@@ -3383,12 +3186,13 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         /// <param name="reservationWorkflowTrigger">The reservation workflow trigger.</param>
         private void LaunchWorkflow( RockContext rockContext, Reservation reservation, ReservationWorkflowTrigger reservationWorkflowTrigger )
         {
-            if ( reservation != null && reservationWorkflowTrigger != null )
+            // The trigger's workflow type is optional in the database and may have been removed
+            if ( reservation != null && reservationWorkflowTrigger != null && reservationWorkflowTrigger.WorkflowTypeId.HasValue )
             {
                 var workflowType = WorkflowTypeCache.Get( reservationWorkflowTrigger.WorkflowTypeId.Value );
                 if ( workflowType != null && ( workflowType.IsActive ?? true ) )
                 {
-                    var workflow = Rock.Model.Workflow.Activate( workflowType, reservationWorkflowTrigger.WorkflowType.WorkTerm, rockContext );
+                    var workflow = Rock.Model.Workflow.Activate( workflowType, workflowType.WorkTerm, rockContext );
                     if ( workflow != null )
                     {
                         var workflowService = new Rock.Model.WorkflowService( rockContext );
@@ -3413,7 +3217,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                                     var qryParam = new Dictionary<string, string>();
                                     qryParam.Add( "WorkflowTypeId", workflowType.Id.ToString() );
                                     qryParam.Add( "WorkflowId", workflow.Id.ToString() );
-                                    NavigateToLinkedPage( "WorkflowEntryPage", qryParam );
+                                    NavigateToLinkedPage( AttributeKey.WorkflowEntryPage, qryParam );
                                 }
                                 else
                                 {
@@ -3578,7 +3382,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 var location = new LocationService( new RockContext() ).Get( slpLocation.SelectedValueAsId().Value );
                 if ( location != null )
                 {
-                    var lavaTemplate = GetAttributeValue( "LocationDetailTemplate" );
+                    var lavaTemplate = GetAttributeValue( AttributeKey.LocationDetailTemplate );
 
                     var mergeFields = Rock.Lava.LavaHelper.GetCommonMergeFields( null );
                     mergeFields.Add( "Location", location );
@@ -3899,18 +3703,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
 
                         phAttributes.ID = "phAttributes_" + reservationResource.Guid.ToString();
 
-                        if ( isEditMode )
-                        {
-                            var excludeKeys = reservationResource.Attributes.Where( a => !editableAttributes.Contains( a.Key ) ).Select( a => a.Key ).ToList();
-                            AddResourceEditControls( reservationResource, phAttributes, reservationResource.IsNew, BlockValidationGroup, excludeKeys );
-                            reservationResource.IsNew = false;
-                        }
-                        else
-                        {
-                            var excludeKeys = reservationResource.Attributes.Where( a => !viewableAttributes.Contains( a.Key ) ).Select( a => a.Key ).ToList();
-                            Rock.Attribute.Helper.AddDisplayControls( reservationResource, phAttributes, excludeKeys, showHeading: false );
-                        }
-
+                        // Add controls to the control tree FIRST (before adding attribute controls)
                         childControl.Controls.Add( headingTitle );
                         childControl.Controls.Add( hfReservationResourceGuid );
                         childControl.Controls.Add( phAttributes );
@@ -3922,6 +3715,19 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                         else
                         {
                             phViewResourceAnswers.Controls.Add( childControl );
+                        }
+
+                        // NOW add the attribute controls (after the control tree is established)
+                        if ( isEditMode )
+                        {
+                            var excludeKeys = reservationResource.Attributes.Where( a => !editableAttributes.Contains( a.Key ) ).Select( a => a.Key ).ToList();
+                            AddResourceEditControls( reservationResource, phAttributes, reservationResource.IsNew, BlockValidationGroup, excludeKeys );
+                            reservationResource.IsNew = false;
+                        }
+                        else
+                        {
+                            var excludeKeys = reservationResource.Attributes.Where( a => !viewableAttributes.Contains( a.Key ) ).Select( a => a.Key ).ToList();
+                            Rock.Attribute.Helper.AddDisplayControls( reservationResource, phAttributes, excludeKeys, showHeading: false );
                         }
                     }
                 }
@@ -4282,6 +4088,12 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             }
         }
 
+        /// <summary>
+        /// Builds the control id for one resource question's edit field, unique per reservation resource and attribute.
+        /// </summary>
+        /// <param name="reservationResourceGuid">The reservation resource's Guid.</param>
+        /// <param name="attribute">The question attribute.</param>
+        /// <returns>The control id.</returns>
         private static string GetResourceAttributeFieldId( Guid reservationResourceGuid, AttributeCache attribute )
         {
             return String.Format( "attribute_field_{0}_resource_{1}", attribute.Id, reservationResourceGuid.ToString().Replace( "-", "_" ) );
@@ -4328,6 +4140,12 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
 
         #region Reservation Door Lock Schedule Methods
 
+        /// <summary>
+        /// Validates the door lock dialog and adds or updates the schedule in the reservation's pending schedules, storing
+        /// its start and end as minutes from the reservation's first start. Nothing is saved to the database until the
+        /// reservation is saved.
+        /// </summary>
+        /// <returns><c>true</c> if the schedule was valid and kept; otherwise, <c>false</c>.</returns>
         private bool SaveReservationDoorLockSchedule()
         {
             ReservationDoorLockSchedule reservationDoorLockSchedule = null;
@@ -4385,6 +4203,10 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             return true;
         }
 
+        /// <summary>
+        /// Removes a schedule from the reservation's pending door lock schedules and rebinds the grid.
+        /// </summary>
+        /// <param name="rowGuid">The door lock schedule's Guid.</param>
         private void RemoveDoorLockSchedule( Guid rowGuid )
         {
             DoorLockSchedulesState.RemoveEntity( rowGuid );
@@ -4392,6 +4214,12 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             BindReservationDoorLockSchedulesGrid();
         }
 
+        /// <summary>
+        /// Reattaches each pending door lock schedule to its reservation, since schedules restored from view state carry only
+        /// the reservation id.
+        /// </summary>
+        /// <param name="doorLockSchedulesState">The pending door lock schedules.</param>
+        /// <param name="rockContext">The rock context used to load the reservations.</param>
         private void Hydrate( List<ReservationDoorLockSchedule> doorLockSchedulesState, RockContext rockContext )
         {
             var reservationService = new ReservationService( rockContext );

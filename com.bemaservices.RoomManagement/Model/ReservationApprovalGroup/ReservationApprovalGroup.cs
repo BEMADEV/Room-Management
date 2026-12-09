@@ -28,6 +28,7 @@ namespace com.bemaservices.RoomManagement.Model
     /// </summary>
     [Table( "_com_bemaservices_RoomManagement_ReservationApprovalGroup" )]
     [DataContract]
+    [Rock.SystemGuid.EntityTypeGuid( com.bemaservices.RoomManagement.SystemGuid.EntityType.RESERVATION_APPROVAL_GROUP )]
     public class ReservationApprovalGroup : Rock.Data.Model<ReservationApprovalGroup>, Rock.Data.IRockEntity
     {
 

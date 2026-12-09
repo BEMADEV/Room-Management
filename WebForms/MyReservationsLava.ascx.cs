@@ -43,14 +43,58 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
     [Category( "BEMA Services > Room Management" )]
     [Description( "Block to display reservations assigned to the current user.  The display format is controlled by a lava template." )]
 
-    [CustomRadioListField( "Role", "Display the active reservations that the current user Initiated / is a Contact for, or is currently Assigned To for approval.", "0^Assigned To,1^Initiated", true, "0", "", 0 )]
-    [CustomRadioListField( "Status", "Display upcoming reservations, or past reservations.", "0^Upcoming,1^Past", true, "0", "", 1 )]
-    [CodeEditorField( "Contents", @"The Lava template to use for displaying reservations assigned to current user.", CodeEditorMode.Lava, CodeEditorTheme.Rock, 400, false, @"{% include '~/Plugins/com_bemaservices/RoomManagement/Assets/Lava/MyReservationsSortable.lava' %}", "", 3 )]
-    [TextField( "Set Panel Title", "The title to display in the panel header. Leave empty to have the block name.", required: false, order: 4 )]
-    [TextField( "Set Panel Icon", "The icon to display in the panel header.", required: false, order: 5 )]
+    [CustomRadioListField( "Role",
+        Key = AttributeKey.Role,
+        Description = "Display the active reservations that the current user Initiated / is a Contact for, or is currently Assigned To for approval.",
+        ListSource = "0^Assigned To,1^Initiated",
+        IsRequired = true,
+        DefaultValue = "0",
+        Order = 0 )]
+    [CustomRadioListField( "Status",
+        Key = AttributeKey.Status,
+        Description = "Display upcoming reservations, or past reservations.",
+        ListSource = "0^Upcoming,1^Past",
+        IsRequired = true,
+        DefaultValue = "0",
+        Order = 1 )]
+    [CodeEditorField( "Contents",
+        Key = AttributeKey.Contents,
+        Description = "The Lava template to use for displaying reservations assigned to current user.",
+        EditorMode = CodeEditorMode.Lava,
+        EditorHeight = 400,
+        IsRequired = true,
+        DefaultValue = @"{% include '~/Plugins/com_bemaservices/RoomManagement/Assets/Lava/MyReservationsSortable.lava' %}",
+        Category = "",
+        Order = 3 )]
+    [TextField( "Set Panel Title",
+        Key = AttributeKey.SetPanelTitle,
+        Description = "The title to display in the panel header. Leave empty to have the block name.",
+        IsRequired = false,
+        Order = 4 )]
+    [TextField( "Set Panel Icon",
+        Key = AttributeKey.SetPanelIcon,
+        Description = "The icon to display in the panel header.",
+        IsRequired = false,
+        Order = 5 )]
     [Rock.SystemGuid.BlockTypeGuid( "0D2E85E7-5881-42C4-9CB1-6F8830BB620B" )]
     public partial class MyReservationsLava : Rock.Web.UI.RockBlock
     {
+        #region Keys
+
+        /// <summary>
+        /// The block setting keys.
+        /// </summary>
+        private static class AttributeKey
+        {
+            public const string Role = "Role";
+            public const string Status = "Status";
+            public const string Contents = "Contents";
+            public const string SetPanelTitle = "SetPanelTitle";
+            public const string SetPanelIcon = "SetPanelIcon";
+        }
+
+        #endregion Keys
+
         #region Base Control Methods
 
         /// <summary>
@@ -99,66 +143,72 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         #region Methods
 
         /// <summary>
-        /// Binds the data.
+        /// Renders the configured reservation Lava template, using an empty list for anonymous visitors.
         /// </summary>
         private void BindData()
         {
             try
             {
-                string role = GetAttributeValue( "Role" );
+                string role = GetAttributeValue( AttributeKey.Role );
                 if ( string.IsNullOrWhiteSpace( role ) )
                 {
                     role = "0";
                 }
 
-                string status = GetAttributeValue( "Status" );
+                string status = GetAttributeValue( AttributeKey.Status );
                 if ( string.IsNullOrWhiteSpace( status ) )
                 {
                     status = "0";
                 }
 
-                string contents = GetAttributeValue( "Contents" );
-                string panelTitle = GetAttributeValue( "SetPanelTitle" );
-                string panelIcon = GetAttributeValue( "SetPanelIcon" );
+                string contents = GetAttributeValue( AttributeKey.Contents );
+                string panelTitle = GetAttributeValue( AttributeKey.SetPanelTitle );
+                string panelIcon = GetAttributeValue( AttributeKey.SetPanelIcon );
 
                 string appRoot = ResolveRockUrl( "~/" );
                 string themeRoot = ResolveRockUrl( "~~/" );
                 contents = contents.Replace( "~~/", themeRoot ).Replace( "~/", appRoot );
 
-                using ( var rockContext = new RockContext() )
+                IEnumerable<Reservation> reservations = Enumerable.Empty<Reservation>();
+                if ( CurrentPersonId.HasValue )
                 {
-                    var reservationQueryOptions = new ReservationQueryOptions();
-                    if ( role == "1" )
+                    using ( var rockContext = new RockContext() )
                     {
-                        reservationQueryOptions.ReservationsByPersonId = CurrentPerson.Id;
-                    }
-                    else
-                    {
-                        reservationQueryOptions.ApprovalsByPersonId = CurrentPerson.Id;
-                    }
+                        var reservationQueryOptions = new ReservationQueryOptions();
+                        if ( role == "1" )
+                        {
+                            reservationQueryOptions.ReservationsByPersonId = CurrentPersonId.Value;
+                        }
+                        else
+                        {
+                            reservationQueryOptions.ApprovalsByPersonId = CurrentPersonId.Value;
+                        }
 
-                    var reservationService = new ReservationService( rockContext );
-                    var reservationQry = reservationService.Queryable( reservationQueryOptions ).AsNoTracking();
+                        var reservationService = new ReservationService( rockContext );
+                        var reservationQry = reservationService.Queryable( reservationQueryOptions ).AsNoTracking();
 
-                    var rockDateTime = RockDateTime.Now;
-                    if ( status == "1" )
-                    {
-                        reservationQry = reservationQry.Where( r => r.LastOccurrenceEndDateTime < rockDateTime );
+                        var rockDateTime = RockDateTime.Now;
+                        if ( status == "1" )
+                        {
+                            reservationQry = reservationQry.Where( r => r.LastOccurrenceEndDateTime < rockDateTime );
+                        }
+                        else
+                        {
+                            reservationQry = reservationQry.Where( r => r.LastOccurrenceEndDateTime >= rockDateTime );
+                        }
+
+                        reservations = reservationQry.ToList().OrderBy( r => r.NextStartDateTime ).ToList();
                     }
-                    else
-                    {
-                        reservationQry = reservationQry.Where( r => r.LastOccurrenceEndDateTime >= rockDateTime );
-                    }
-
-                    var mergeFields = new Dictionary<string, object>();
-                    mergeFields.Add( "Role", role );
-                    mergeFields.Add( "Status", status );
-                    mergeFields.Add( "Reservations", reservationQry.ToList().OrderBy( r => r.NextStartDateTime ) );
-                    mergeFields.Add( "PanelTitle", panelTitle );
-                    mergeFields.Add( "PanelIcon", panelIcon );
-
-                    lContents.Text = contents.ResolveMergeFields( mergeFields );
                 }
+
+                var mergeFields = new Dictionary<string, object>();
+                mergeFields.Add( "Role", role );
+                mergeFields.Add( "Status", status );
+                mergeFields.Add( "Reservations", reservations );
+                mergeFields.Add( "PanelTitle", panelTitle );
+                mergeFields.Add( "PanelIcon", panelIcon );
+
+                lContents.Text = contents.ResolveMergeFields( mergeFields );
 
             }
             catch ( Exception ex )

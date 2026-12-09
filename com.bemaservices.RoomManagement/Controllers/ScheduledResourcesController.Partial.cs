@@ -32,7 +32,7 @@ using Rock.Web.Cache;
 namespace Rock.Rest.Controllers
 {
     /// <summary>
-    /// Controller for the scheduled Resources.
+    /// Returns scheduled-resource categories and available resources for the picker.
     /// </summary>
     public partial class ScheduledResourcesController : Rock.Rest.ApiController<Rock.Model.Category>
     {
@@ -45,7 +45,7 @@ namespace Rock.Rest.Controllers
     public partial class ScheduledResourcesController
     {
         /// <summary>
-        /// Controller for the scheduled Resources.
+        /// Gets the child categories or authorized resources matching the scheduled-resource picker filters.
         /// </summary>
         /// <param name="id">The identifier.</param>
         /// <param name="rootCategoryId">The root category identifier.</param>
@@ -151,20 +151,23 @@ namespace Rock.Rest.Controllers
                 // if id is zero and we have a rootCategory, show the children of that rootCategory (but don't show the rootCategory)
                 int parentItemId = id == 0 ? rootCategoryId : id;
 
-                var resourceHashString = String.Format( "{0}|{1}|{2}|{3}|{4}|{5}",
+                var resourceHashString = String.Format( "{0}|{1}|{2}|{3}|{4}|{5}|{6}",
                     reservationId.ToStringSafe(),
                     iCalendarContent.ToStringSafe(),
                     setupTime.ToStringSafe(),
                     cleanupTime.ToStringSafe(),
                     includeAllCampuses.ToStringSafe(),
-                    campusId.ToStringSafe() );
+                    campusId.ToStringSafe(),
+                    String.Join( ",", locationIdsList ) );
 
                 var resourceHash = resourceHashString.Md5Hash();
+                var resourceEntityTypeId = EntityTypeCache.GetId( com.bemaservices.RoomManagement.SystemGuid.EntityType.RESOURCE );
 
                 // See if the calculations have already been made
                 var resourceAvailabilityList = new List<ResourceAvailability>();
                 var currentDateTime = RockDateTime.Now;
                 var resourceEntitySet = entitySetService.Queryable( "Items" ).AsNoTracking()
+                    .Where( es => es.EntityTypeId == resourceEntityTypeId )
                     .Where( es => es.Note == resourceHash )
                     .Where( es => !es.ExpireDateTime.HasValue || es.ExpireDateTime.Value > currentDateTime )
                     .FirstOrDefault();
@@ -197,7 +200,7 @@ namespace Rock.Rest.Controllers
 
                     var entitySet = new EntitySet()
                     {
-                        EntityTypeId = EntityTypeCache.GetId( com.bemaservices.RoomManagement.SystemGuid.EntityType.RESOURCE ),
+                        EntityTypeId = resourceEntityTypeId,
                         ExpireDateTime = RockDateTime.Now.AddMinutes( 30 ),
                         Note = resourceHash
                     };
@@ -217,48 +220,53 @@ namespace Rock.Rest.Controllers
                     rockContext.SaveChanges();
                 }
 
-                if ( resourceAvailabilityList.Where( r => r.CategoryId == parentItemId ) != null )
+                // do a ToList to load from database prior to ordering by name, just in case Name is a virtual property
+                var itemsList = resourceAvailabilityList.Where( r => r != null && r.CategoryId == parentItemId ).ToList();
+                var resourceIds = itemsList.Select( item => item.ResourceId ).Distinct().ToList();
+                var resourcesById = new Dictionary<int, Resource>();
+                const int resourceBatchSize = 1000;
+
+                for ( int batchStart = 0; batchStart < resourceIds.Count; batchStart += resourceBatchSize )
                 {
-                    // do a ToList to load from database prior to ordering by name, just in case Name is a virtual property
-                    var itemsList = resourceAvailabilityList.Where( r => r.CategoryId == parentItemId ).ToList();
+                    var resourceIdBatch = resourceIds.Skip( batchStart ).Take( resourceBatchSize ).ToList();
+                    var resources = resourceService.Queryable( "Campus" ).AsNoTracking()
+                        .Where( resource => resourceIdBatch.Contains( resource.Id ) )
+                        .ToList();
 
-                    foreach ( var categorizedItem in itemsList.OrderBy( i => i.ResourceName ) )
+                    foreach ( var resource in resources )
                     {
-                        var resource = resourceService.Get( categorizedItem.ResourceId );
-                        if ( categorizedItem != null && resource != null && resource.IsAuthorized( Authorization.VIEW, currentPerson ) )
+                        resourcesById.Add( resource.Id, resource );
+                    }
+                }
+
+                foreach ( var categorizedItem in itemsList.OrderBy( i => i.ResourceName ) )
+                {
+                    Resource resource;
+                    if ( resourcesById.TryGetValue( categorizedItem.ResourceId, out resource ) && resource.IsAuthorized( Authorization.VIEW, currentPerson ) )
+                    {
+                        // None left unreserved means reserved; none left once requests are counted means conflicted
+                        var color = TreeAvailabilityColor.Get(
+                            categorizedItem.UnreservedQuantity.HasValue && categorizedItem.UnreservedQuantity <= 0,
+                            categorizedItem.UnconflictedQuantity.HasValue && categorizedItem.UnconflictedQuantity <= 0 );
+
+                        var availableQuantity = string.Empty;
+                        if ( categorizedItem.UnreservedQuantity.HasValue )
                         {
-                            var color = "Green";
-                            if ( categorizedItem.UnreservedQuantity.HasValue && categorizedItem.UnreservedQuantity <= 0 )
-                            {
-                                color = "Red";
-                            }
-                            else
-                            {
-                                if ( categorizedItem.UnconflictedQuantity.HasValue && categorizedItem.UnconflictedQuantity <= 0 )
-                                {
-                                    color = "Orange";
-                                }
-                            }
-
-                            var availableQuantity = string.Empty;
-                            if ( categorizedItem.UnreservedQuantity.HasValue )
-                            {
-                                availableQuantity = string.Format( " ({0})", categorizedItem.UnreservedQuantity );
-                            }
-
-                            var scheduledCategoryItem = new ScheduledCategoryItem();
-                            scheduledCategoryItem.Id = resource.Id.ToString();
-                            scheduledCategoryItem.IsActive = true;
-                            scheduledCategoryItem.Name = String.Format( "<span style='color:{0};'>{1}{2} {3}</span>",
-                                color,
-                                resource.Name,
-                                availableQuantity,
-                                resource.Campus != null ? string.Format( "[{0}]", resource.Campus.Name ) : "" );
-                            scheduledCategoryItem.IsCategory = false;
-                            scheduledCategoryItem.IconCssClass = resource.GetPropertyValue( "IconCssClass" ) as string ?? defaultIconCssClass;
-                            scheduledCategoryItem.IconSmallUrl = string.Empty;
-                            categoryItemList.Add( scheduledCategoryItem );
+                            availableQuantity = string.Format( " ({0})", categorizedItem.UnreservedQuantity );
                         }
+
+                        var scheduledCategoryItem = new ScheduledCategoryItem();
+                        scheduledCategoryItem.Id = resource.Id.ToString();
+                        scheduledCategoryItem.IsActive = true;
+                        scheduledCategoryItem.Name = String.Format( "<span style='color:{0};'>{1}{2} {3}</span>",
+                            color,
+                            System.Web.HttpUtility.HtmlEncode( resource.Name ),
+                            availableQuantity,
+                            resource.Campus != null ? string.Format( "[{0}]", System.Web.HttpUtility.HtmlEncode( resource.Campus.Name ) ) : "" );
+                        scheduledCategoryItem.IsCategory = false;
+                        scheduledCategoryItem.IconCssClass = resource.GetPropertyValue( "IconCssClass" ) as string ?? defaultIconCssClass;
+                        scheduledCategoryItem.IconSmallUrl = string.Empty;
+                        categoryItemList.Add( scheduledCategoryItem );
                     }
                 }
             }

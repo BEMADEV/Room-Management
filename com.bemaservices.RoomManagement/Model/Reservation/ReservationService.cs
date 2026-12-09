@@ -18,6 +18,7 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Data.Entity;
+using System.IO;
 using System.Linq;
 using System.Text;
 using com.bemaservices.RoomManagement.Utility.RockInternalMethods;
@@ -41,7 +42,7 @@ namespace com.bemaservices.RoomManagement.Model
     /// Implements the <see cref="Rock.Data.Service{com.bemaservices.RoomManagement.Model.Reservation}" />
     /// </summary>
     /// <seealso cref="Rock.Data.Service{com.bemaservices.RoomManagement.Model.Reservation}" />
-    public class ReservationService : Service<Reservation>
+    public partial class ReservationService : Service<Reservation>
     {
         /// <summary>
         /// Initializes a new instance of the <see cref="ReservationService" /> class.
@@ -171,7 +172,7 @@ namespace com.bemaservices.RoomManagement.Model
                                                 ( ag.CampusId == null || ag.CampusId == r.CampusId )
                                                 )
                                             .SelectMany( ag => ag.ApprovalGroup.Members )
-                                            .Any( m => m.PersonId == approvalPersonId && m.GroupMemberStatus == GroupMemberStatus.Active )
+                                            .Any( m => m.PersonId == approvalPersonId && m.GroupMemberStatus == GroupMemberStatus.Active && m.Person.IsDeceased == false )
                                     ) ||
                                     (
                                         r.ApprovalState == ReservationApprovalState.PendingFinalApproval &&
@@ -181,7 +182,7 @@ namespace com.bemaservices.RoomManagement.Model
                                                 ( ag.CampusId == null || ag.CampusId == r.CampusId )
                                                 )
                                             .SelectMany( ag => ag.ApprovalGroup.Members )
-                                            .Any( m => m.PersonId == approvalPersonId && m.GroupMemberStatus == GroupMemberStatus.Active )
+                                            .Any( m => m.PersonId == approvalPersonId && m.GroupMemberStatus == GroupMemberStatus.Active && m.Person.IsDeceased == false )
                                     ) ||
                                     (
                                         r.ApprovalState == ReservationApprovalState.PendingSpecialApproval &&
@@ -236,7 +237,12 @@ namespace com.bemaservices.RoomManagement.Model
             if ( reservationQueryOptions.DataViewId != null )
             {
                 var dataView = DataViewCache.Get( reservationQueryOptions.DataViewId.Value );
-                if ( dataView != null )
+                if ( dataView != null && dataView.EntityTypeId != EntityTypeCache.GetId<Reservation>() )
+                {
+                    // Another entity type's ids would match unrelated reservations, so match nothing instead
+                    qry = qry.Where( r => false );
+                }
+                else if ( dataView != null )
                 {
                     var dataViewReservationIds = dataView.GetQuery().Select( r => r.Id ).ToList();
                     qry = qry.Where( r => dataViewReservationIds.Contains( r.Id ) );
@@ -316,20 +322,44 @@ namespace com.bemaservices.RoomManagement.Model
             {
                 using ( var rockContext = new RockContext() )
                 {
-                    var newPhoto = item.SetupPhoto.CloneWithoutIdentity();
-                    newPhoto.DatabaseData = item.SetupPhoto.DatabaseData.CloneWithoutIdentity();
-                    newPhoto.IsTemporary = true;
-                    var binaryFileService = new BinaryFileService( rockContext );
-                    binaryFileService.Add( newPhoto );
-                    rockContext.SaveChanges();
-                    newItem.SetupPhoto = newPhoto;
-                    newItem.SetupPhotoId = newPhoto.Id;
+                    using ( var sourceStream = item.SetupPhoto.ContentStream )
+                    using ( var contentStream = new MemoryStream() )
+                    {
+                        if ( sourceStream != null )
+                        {
+                            sourceStream.CopyTo( contentStream );
+                            contentStream.Position = 0;
+
+                            var newPhoto = new BinaryFile
+                            {
+                                FileName = item.SetupPhoto.FileName,
+                                Description = item.SetupPhoto.Description,
+                                MimeType = item.SetupPhoto.MimeType,
+                                FileSize = item.SetupPhoto.FileSize,
+                                BinaryFileTypeId = item.SetupPhoto.BinaryFileTypeId,
+                                IsTemporary = true,
+                                ContentStream = contentStream
+                            };
+
+                            var binaryFileService = new BinaryFileService( rockContext );
+                            binaryFileService.Add( newPhoto );
+                            rockContext.SaveChanges();
+                            newItem.SetupPhoto = newPhoto;
+                            newItem.SetupPhotoId = newPhoto.Id;
+                        }
+                    }
                 }
             }
 
             return newItem;
         }
 
+        /// <summary>
+        /// Replaces the people related to a reservation for one purpose, using Rock's related entities.
+        /// </summary>
+        /// <param name="reservationId">The reservation identifier.</param>
+        /// <param name="participants">The people to relate to the reservation.</param>
+        /// <param name="purposeKey">The purpose key that groups these relationships.</param>
         public void SetReservationParticipants( int reservationId, List<PersonAlias> participants, string purposeKey )
         {
             this.RelatedEntities.SetRelatedToSourceEntity( reservationId, participants, purposeKey );
@@ -340,105 +370,44 @@ namespace com.bemaservices.RoomManagement.Model
         #region Reservation Conflict Methods
 
         /// <summary>
-        /// Gets the conflicting reservation summaries.
-        /// </summary>
-        /// <param name="newReservation">The new reservation.</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
-        /// <returns>IEnumerable&lt;ReservationSummary&gt;.</returns>
-        private IEnumerable<Model.ReservationSummary> GetConflictingReservationSummaries( Reservation newReservation, bool arePotentialConflictsReturned = false )
-        {
-            return GetConflictingReservationSummaries( newReservation, Queryable(), arePotentialConflictsReturned );
-        }
-
-        /// <summary>
-        /// Gets the conflicting reservation summaries.
-        /// </summary>
-        /// <param name="newReservation">The new reservation.</param>
-        /// <param name="existingReservationQry">The existing reservation qry.</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
-        /// <returns>IEnumerable&lt;ReservationSummary&gt;.</returns>
-        private List<Model.ReservationSummary> GetConflictingReservationSummaries( Reservation newReservation, IQueryable<Reservation> existingReservationQry, bool arePotentialConflictsReturned = false )
-        {
-            var newReservationQry = new List<Reservation>() { newReservation }.AsQueryable();
-            var filteredExistingReservationQry = existingReservationQry.AsNoTracking().ValidExistingReservations( newReservation.Id, arePotentialConflictsReturned );
-
-            var qryStartTime = RockDateTime.Now;
-            if ( newReservation.FirstOccurrenceStartDateTime.HasValue && newReservation.FirstOccurrenceStartDateTime > qryStartTime )
-            {
-                qryStartTime = newReservation.FirstOccurrenceStartDateTime.Value;
-            }
-
-            var qryEndTime = newReservation.LastOccurrenceEndDateTime ?? RockDateTime.Now.AddYears( 1 );
-            var newReservationSummaries = newReservationQry.GetReservationSummaries( qryStartTime, qryEndTime );
-            var existingReservationSummaries = filteredExistingReservationQry.GetReservationSummaries( qryStartTime, qryEndTime );
-
-            return existingReservationSummaries.WhereConflictsExist( newReservationSummaries );
-        }
-
-        /// <summary>
-        /// Generates the conflict information.
+        /// Generates the conflict message for a reservation: each of its locations that's already reserved, then each of its
+        /// resources that would be over-booked, with the existing reservations causing each conflict.
         /// </summary>
         /// <param name="reservation">The reservation.</param>
-        /// <param name="detailPageRoute">The detail page route.</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
-        /// <returns>System.String.</returns>
+        /// <param name="detailPageRoute">The reservation detail page route, used to link to conflicting reservations.</param>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <returns>The conflict HTML, or an empty string if there are no conflicts.</returns>
         public string GenerateConflictInfo( Reservation reservation, string detailPageRoute, bool arePotentialConflictsReturned = false )
         {
-            // Check to make sure that nothing has a scheduling conflict.
-            bool hasConflict = false;
-            StringBuilder sb = new StringBuilder();
+            var reservationCheck = CheckReservation( reservation, arePotentialConflictsReturned );
+            return BuildConflictInfo( reservation, reservationCheck, detailPageRoute, arePotentialConflictsReturned );
+        }
 
-            if ( arePotentialConflictsReturned )
-            {
-                sb.Append( "<b>The following items can be reserved, but have also been requested for the scheduled times:</b><br><ul>" );
-            }
-            else
-            {
-                sb.Append( "<b>The following items can not be reserved, as they are already reserved for the scheduled times:</b><br><ul>" );
-            }
+        /// <summary>
+        /// Starts the conflict checks for one reservation.
+        /// </summary>
+        /// <param name="reservation">The reservation.</param>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <param name="extraLocationId">A location to check that isn't on the reservation yet, or <c>null</c>.</param>
+        /// <returns>The reservation's conflict checks.</returns>
+        private ReservationConflictChecker.ReservationCheck CheckReservation( Reservation reservation, bool arePotentialConflictsReturned, int? extraLocationId = null )
+        {
+            var extraLocationIds = extraLocationId.HasValue ? new List<int> { extraLocationId.Value } : null;
+            var conflictChecker = new ReservationConflictChecker( this, new List<Reservation> { reservation }, arePotentialConflictsReturned, extraLocationIds );
+            return conflictChecker.Check( reservation );
+        }
 
-            var reservedLocationIds = GetReservedLocationIds( reservation, true, arePotentialConflictsReturned );
-
-            // Check self
-            string message = string.Empty;
-            foreach ( var location in reservation.ReservationLocations.Where( l => reservedLocationIds.Contains( l.LocationId ) ) )
-            {
-                //sb.AppendFormat( "<li>{0}</li>", location.Location.Name );
-                message = BuildLocationConflictHtmlList( reservation, location.Location.Id, detailPageRoute, arePotentialConflictsReturned );
-                if ( message != null )
-                {
-                    sb.AppendFormat( "<li>{0} due to:<ul>{1}</ul></li>", location.Location.Name, message );
-                }
-                else
-                {
-                    sb.AppendFormat( "<li>{0}</li>", location.Location.Name );
-                }
-                hasConflict = true;
-            }
-
-            // Check resources...
-            var resources = reservation.ReservationResources.Select( rr => rr.Resource ).Distinct().ToList();
-            foreach ( var resource in resources )
-            {
-                var reservationQuantity = reservation.ReservationResources.Where( rr => rr.ResourceId == resource.Id ).Sum( rr => rr.Quantity );
-                var availableQuantity = GetAvailableResourceQuantity( resource, reservation, arePotentialConflictsReturned );
-                if ( availableQuantity.HasValue && availableQuantity - reservationQuantity < 0 )
-                {
-                    message = BuildResourceConflictHtmlList( reservation, resource.Id, detailPageRoute, arePotentialConflictsReturned );
-                    sb.AppendFormat( "<li>{0} [note: only {1} available] due to:<ul>{2}</ul></li>", resource.Name, availableQuantity, message );
-                    hasConflict = true;
-                }
-            }
-
-            if ( hasConflict )
-            {
-                sb.Append( "</ul>" );
-                return sb.ToString();
-            }
-            else
-            {
-                return string.Empty;
-            }
+        /// <summary>
+        /// Starts the conflict checks for one resource on one reservation, loading only the existing reservations that book
+        /// that resource. Only the resource checks can be asked of the result.
+        /// </summary>
+        /// <param name="reservation">The reservation.</param>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <param name="resourceId">The resource to check; it doesn't have to be on the reservation.</param>
+        /// <returns>The reservation's resource checks.</returns>
+        private ReservationConflictChecker.ReservationCheck CheckReservationResource( Reservation reservation, bool arePotentialConflictsReturned, int resourceId )
+        {
+            return ReservationConflictChecker.ForResource( this, reservation, arePotentialConflictsReturned, resourceId ).Check( reservation );
         }
 
         #endregion
@@ -446,91 +415,35 @@ namespace com.bemaservices.RoomManagement.Model
         #region Location Conflict Methods
 
         /// <summary>
-        /// Gets the  location ids for any existing non-denied reservations that have the a location as the ones in the given newReservation object.
+        /// Gets the locations the reservation can't use because an overlapping existing reservation has booked them, or one of
+        /// their ancestors or descendants. With <paramref name="filterByLocations" /> off, every booked location counts, which
+        /// is how the location picker marks the locations that are taken at the reservation's times.
         /// </summary>
         /// <param name="newReservation">The new reservation.</param>
-        /// <param name="filterByLocations">if set to <c>true</c> [filter by locations].</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
-        /// <param name="areAncestorsReturned">if set to <c>true</c> [are ancestors returned].</param>
-        /// <returns>List&lt;System.Int32&gt;.</returns>
+        /// <param name="filterByLocations">if set to <c>true</c>, only existing reservations sharing a location (or one of that location's ancestors or descendants) with the new reservation count.</param>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <param name="areAncestorsReturned">if set to <c>true</c>, the booked locations' ancestors are returned too.</param>
+        /// <returns>The reserved location identifiers.</returns>
         public List<int> GetReservedLocationIds( Reservation newReservation, bool filterByLocations = true, bool arePotentialConflictsReturned = false, bool areAncestorsReturned = true )
         {
-            var locationService = new LocationService( new RockContext() );
+            var conflictChecker = filterByLocations
+                ? new ReservationConflictChecker( this, new List<Reservation> { newReservation }, arePotentialConflictsReturned )
+                : ReservationConflictChecker.ForEveryLocation( this, newReservation, arePotentialConflictsReturned );
 
-            // Get any Locations related to those reserved by the new Reservation
-            var newReservationLocationIds = newReservation.ReservationLocations.Select( rl => rl.LocationId ).ToList();
-            var relevantLocationIds = new List<int>();
-            relevantLocationIds.AddRange( newReservationLocationIds );
-            relevantLocationIds.AddRange( newReservationLocationIds.SelectMany( l => locationService.GetAllAncestorIds( l ) ) );
-            relevantLocationIds.AddRange( newReservationLocationIds.SelectMany( l => locationService.GetAllDescendentIds( l ) ) );
-
-            // Get any Reservations containing related Locations
-            var existingReservationQry = Queryable();
-            if ( filterByLocations )
-            {
-                existingReservationQry = existingReservationQry.Where( r => r.ReservationLocations.Any( rl => relevantLocationIds.Contains( rl.LocationId ) ) );
-            }
-
-            // Check existing Reservations for conflicts
-            IEnumerable<Model.ReservationSummary> conflictingReservationSummaries = GetConflictingReservationSummaries( newReservation, existingReservationQry, arePotentialConflictsReturned );
-
-            // Grab any locations booked by conflicting Reservations
-            var reservedLocationIds = conflictingReservationSummaries.SelectMany( currentReservationSummary =>
-                    currentReservationSummary.ReservationLocations.Where( rl =>
-                        rl.ApprovalState != ReservationLocationApprovalState.Denied )
-                        .Select( rl => rl.LocationId )
-                        )
-                  .Distinct();
-
-            var reservedLocationAndChildIds = new List<int>();
-            reservedLocationAndChildIds.AddRange( reservedLocationIds );
-            reservedLocationAndChildIds.AddRange( reservedLocationIds.SelectMany( l => locationService.GetAllDescendentIds( l ) ) );
-
-            if ( areAncestorsReturned )
-            {
-                reservedLocationAndChildIds.AddRange( reservedLocationIds.SelectMany( l => locationService.GetAllAncestorIds( l ) ) );
-            }
-
-            return reservedLocationAndChildIds;
+            return conflictChecker.Check( newReservation ).GetReservedLocationIds( areAncestorsReturned ).ToList();
         }
 
         /// <summary>
-        /// Gets the conflicts for location identifier.
+        /// Gets the non-denied bookings of a location, its ancestors and its descendants by existing reservations that overlap
+        /// the new reservation. The location doesn't have to be on the new reservation.
         /// </summary>
         /// <param name="locationId">The location identifier.</param>
         /// <param name="newReservation">The new reservation.</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
-        /// <returns>List&lt;ReservationConflict&gt;.</returns>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <returns>The distinct location conflicts.</returns>
         public List<ReservationConflict> GetConflictsForLocationId( int locationId, Reservation newReservation, bool arePotentialConflictsReturned = false )
         {
-            var locationService = new LocationService( new RockContext() );
-
-            var relevantLocationIds = new List<int>();
-            relevantLocationIds.Add( locationId );
-            relevantLocationIds.AddRange( locationService.GetAllAncestorIds( locationId ) );
-            relevantLocationIds.AddRange( locationService.GetAllDescendentIds( locationId ) );
-
-            // Get any Reservations containing related Locations
-            var existingReservationQry = Queryable().Where( r => r.ReservationLocations.Any( rl => relevantLocationIds.Contains( rl.LocationId ) ) );
-
-            // Check existing Reservations for conflicts
-            IEnumerable<Model.ReservationSummary> conflictingReservationSummaries = GetConflictingReservationSummaries( newReservation, existingReservationQry, arePotentialConflictsReturned );
-            var locationConflicts = conflictingReservationSummaries.SelectMany( currentReservationSummary =>
-                    currentReservationSummary.ReservationLocations.Where( rl =>
-                        rl.ApprovalState != ReservationLocationApprovalState.Denied &&
-                        relevantLocationIds.Contains( rl.LocationId ) )
-                     .Select( rl => new ReservationConflict
-                     {
-                         LocationId = rl.LocationId,
-                         LocationName = rl.Location.Name,
-                         ReservationId = rl.ReservationId,
-                         ReservationName = rl.Reservation.Name,
-                         ReservationSchedule = rl.Reservation.Schedule.ToFriendlyScheduleText()
-                     } ) )
-                 .Distinct()
-                 .ToList();
-
-            return locationConflicts;
+            return CheckReservation( newReservation, arePotentialConflictsReturned, extraLocationId: locationId ).GetLocationConflicts( locationId );
         }
 
         /// <summary>
@@ -539,33 +452,12 @@ namespace com.bemaservices.RoomManagement.Model
         /// <param name="newReservation">The new reservation.</param>
         /// <param name="locationId">The location identifier.</param>
         /// <param name="detailPageRoute">The detail page route.</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
         /// <returns>an HTML List if conflicts exists; null otherwise.</returns>
         public string BuildLocationConflictHtmlList( Reservation newReservation, int locationId, string detailPageRoute, bool arePotentialConflictsReturned = false )
         {
             var conflicts = GetConflictsForLocationId( locationId, newReservation, arePotentialConflictsReturned );
-
-            if ( conflicts.Any() )
-            {
-                StringBuilder sb = new StringBuilder();
-                detailPageRoute = detailPageRoute.StartsWith( "/" ) ? detailPageRoute : "/" + detailPageRoute;
-
-                foreach ( var conflict in conflicts )
-                {
-                    sb.AppendFormat( "<li>{0} [on {1} via <a href='{4}?ReservationId={2}' target='_blank'>'{3}'</a>]</li>",
-                        conflict.LocationName,
-                        conflict.ReservationSchedule,
-                        conflict.ReservationId,
-                        conflict.ReservationName,
-                        detailPageRoute
-                        );
-                }
-                return sb.ToString();
-            }
-            else
-            {
-                return null;
-            }
+            return FormatLocationConflicts( conflicts, detailPageRoute );
         }
 
         #endregion
@@ -573,13 +465,15 @@ namespace com.bemaservices.RoomManagement.Model
         #region Resource Conflict Methods
 
         /// <summary>
-        /// Gets the  location ids for any existing non-denied reservations that have the a location as the ones in the given newReservation object.
+        /// Gets each resource's total quantity and how many are already booked (and requested) at the new reservation's times,
+        /// for the resource picker. The existing reservations for every listed resource are loaded once per approval state set
+        /// instead of once per resource.
         /// </summary>
         /// <param name="newReservation">The new reservation.</param>
-        /// <param name="filterByLocations">if set to <c>true</c> [filter by locations].</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
-        /// <param name="areAncestorsReturned">if set to <c>true</c> [are ancestors returned].</param>
-        /// <returns>List&lt;System.Int32&gt;.</returns>
+        /// <param name="includeAllCampuses">if set to <c>false</c>, only resources at <paramref name="campusId" /> or with no campus are listed.</param>
+        /// <param name="campusId">The campus identifier.</param>
+        /// <param name="locationIds">If any, only resources at one of these locations or with no location are listed.</param>
+        /// <returns>The resources' availabilities.</returns>
         public List<ResourceAvailability> GetResourceAvailabilities( Reservation newReservation,
                 bool includeAllCampuses = true,
                 int campusId = 0,
@@ -604,6 +498,13 @@ namespace com.bemaservices.RoomManagement.Model
                 }
 
                 var resourceList = resourceQry.ToList();
+                var resourceIds = resourceList.Select( r => r.Id ).ToList();
+                var reservations = new List<Reservation> { newReservation };
+
+                // One check against booked reservations and one against requested ones covers every resource
+                var reservedCheck = new ReservationConflictChecker( this, reservations, false, null, resourceIds ).Check( newReservation );
+                var conflictedCheck = new ReservationConflictChecker( this, reservations, true, null, resourceIds ).Check( newReservation );
+
                 foreach ( var resource in resourceList )
                 {
                     var resourceAvailability = new ResourceAvailability();
@@ -611,8 +512,8 @@ namespace com.bemaservices.RoomManagement.Model
                     resourceAvailability.ResourceName = resource.Name;
                     resourceAvailability.CategoryId = resource.CategoryId;
                     resourceAvailability.TotalQuantity = resource.Quantity;
-                    resourceAvailability.ReservedQuantity = GetBookedResourceQuantity( resource, newReservation, false );
-                    resourceAvailability.ConflictedQuantity = GetBookedResourceQuantity( resource, newReservation, true );
+                    resourceAvailability.ReservedQuantity = reservedCheck.GetBookedResourceQuantity( resource.Id );
+                    resourceAvailability.ConflictedQuantity = conflictedCheck.GetBookedResourceQuantity( resource.Id );
                     availabilityList.Add( resourceAvailability );
                 }
             }
@@ -621,90 +522,47 @@ namespace com.bemaservices.RoomManagement.Model
         }
 
         /// <summary>
-        /// Gets the available resource quantity for the given resource, during the time (schedule)
-        /// of the given resource -- but excluding the ones used by the given resource.
+        /// Gets how many of a resource are left for the reservation once the most booked at once by overlapping existing
+        /// reservations is taken out. The reservation's own bookings aren't counted, and the resource doesn't have to be on it.
         /// </summary>
         /// <param name="resource">The resource.</param>
         /// <param name="reservation">The reservation.</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
-        /// <returns>a quantity of available resources at</returns>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <returns>The available quantity, or <c>null</c> if the resource's quantity isn't limited.</returns>
         public int? GetAvailableResourceQuantity( Resource resource, Reservation reservation, bool arePotentialConflictsReturned = false )
         {
-            // For each new reservation summary, make sure that the quantities of existing summaries that come into contact with it
-            // do not exceed the resource's quantity
-
             if ( !resource.Quantity.HasValue )
             {
                 return null;
             }
-            else
-            {
-                var maxReservedQuantity = GetBookedResourceQuantity( resource, reservation, arePotentialConflictsReturned );
-                return resource.Quantity - maxReservedQuantity;
-            }
+
+            return CheckReservationResource( reservation, arePotentialConflictsReturned, resource.Id ).GetAvailableResourceQuantity( resource );
         }
 
         /// <summary>
-        /// Gets the available resource quantity for the given resource, during the time (schedule)
-        /// of the given resource -- but excluding the ones used by the given resource.
+        /// Gets the most of a resource booked at once by existing reservations overlapping any one of the reservation's
+        /// occurrences. The reservation's own bookings aren't counted, and the resource doesn't have to be on it.
         /// </summary>
         /// <param name="resource">The resource.</param>
         /// <param name="reservation">The reservation.</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
-        /// <returns>a quantity of available resources at</returns>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <returns>The peak booked quantity, or 0 if the reservation has no occurrences in the window.</returns>
         public int? GetBookedResourceQuantity( Resource resource, Reservation reservation, bool arePotentialConflictsReturned = false )
         {
-            var qryStartTime = reservation.FirstOccurrenceStartDateTime ?? RockDateTime.Now.AddMonths( -1 );
-            var qryEndTime = reservation.LastOccurrenceEndDateTime ?? RockDateTime.Now.AddYears( 1 );
-
-            // Get all existing non-denied reservations (for a huge time period; a month before now and a year after
-            // now) which have the given resource in them.
-            var existingValidReservations = Queryable().AsNoTracking().ValidExistingReservations( reservation.Id, arePotentialConflictsReturned ).Where( r => r.ReservationResources.Any( rr => resource.Id == rr.ResourceId ) );
-            var existingReservationSummaries = existingValidReservations.GetReservationSummaries( qryStartTime, qryEndTime );
-
-            // Now narrow the reservations down to only the ones in the matching/overlapping time frame
-            var newReservationList = new List<Reservation>() { reservation }.AsQueryable();
-            var newReservationSummaries = newReservationList.GetReservationSummaries( qryStartTime, qryEndTime );
-            var reservedQuantities = newReservationSummaries
-                .Select( newReservationSummary =>
-                    newReservationSummary.MatchingSummaries( existingReservationSummaries ).ReservedResourceQuantity( resource.Id )
-               );
-
-            var maxReservedQuantity = reservedQuantities.Count() > 0 ? reservedQuantities.Max() : 0;
-            return maxReservedQuantity;
+            return CheckReservationResource( reservation, arePotentialConflictsReturned, resource.Id ).GetBookedResourceQuantity( resource.Id );
         }
 
         /// <summary>
-        /// Gets the conflicts for resource identifier.
+        /// Gets the non-denied, quantified bookings of a resource by existing reservations that overlap the new reservation.
+        /// The resource doesn't have to be on the new reservation.
         /// </summary>
         /// <param name="resourceId">The resource identifier.</param>
         /// <param name="newReservation">The new reservation.</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
-        /// <returns>List&lt;ReservationConflict&gt;.</returns>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
+        /// <returns>The distinct resource conflicts.</returns>
         public List<ReservationConflict> GetConflictsForResourceId( int resourceId, Reservation newReservation, bool arePotentialConflictsReturned = false )
         {
-            // Get any Reservations containing related Locations
-            var existingReservationQry = Queryable().Where( r => r.ReservationResources.Any( rl => rl.ResourceId == resourceId ) );
-
-            // Check existing Reservations for conflicts
-            IEnumerable<Model.ReservationSummary> conflictingReservationSummaries = GetConflictingReservationSummaries( newReservation, existingReservationQry, arePotentialConflictsReturned );
-            var locationConflicts = conflictingReservationSummaries.SelectMany( currentReservationSummary =>
-                    currentReservationSummary.ReservationResources.Where( rr =>
-                        rr.ApprovalState != ReservationResourceApprovalState.Denied &&
-                        rr.ResourceId == resourceId &&
-                        rr.Quantity.HasValue )
-                     .Select( rr => new ReservationConflict
-                     {
-                         ResourceId = rr.ResourceId,
-                         ResourceName = rr.Resource.Name,
-                         ResourceQuantity = rr.Quantity.Value,
-                         ReservationId = rr.ReservationId,
-                         ReservationName = rr.Reservation.Name,
-                         ReservationSchedule = rr.Reservation.Schedule.ToFriendlyScheduleText()
-                     } ) )
-                 .Distinct()
-                 .ToList();
-            return locationConflicts;
+            return CheckReservationResource( newReservation, arePotentialConflictsReturned, resourceId ).GetResourceConflicts( resourceId );
         }
 
         /// <summary>
@@ -713,34 +571,12 @@ namespace com.bemaservices.RoomManagement.Model
         /// <param name="newReservation">The new reservation.</param>
         /// <param name="resourceId">The resource identifier.</param>
         /// <param name="detailPageRoute">The detail page route.</param>
-        /// <param name="arePotentialConflictsReturned">if set to <c>true</c> [are potential conflicts returned].</param>
+        /// <param name="arePotentialConflictsReturned">if set to <c>true</c>, check against requested but not yet booked reservations instead.</param>
         /// <returns>an HTML List if conflicts exists; null otherwise.</returns>
         public string BuildResourceConflictHtmlList( Reservation newReservation, int resourceId, string detailPageRoute, bool arePotentialConflictsReturned = false )
         {
             var conflicts = GetConflictsForResourceId( resourceId, newReservation, arePotentialConflictsReturned );
-
-            if ( conflicts.Any() )
-            {
-                StringBuilder sb = new StringBuilder();
-                detailPageRoute = detailPageRoute.StartsWith( "/" ) ? detailPageRoute : "/" + detailPageRoute;
-
-                foreach ( var conflict in conflicts )
-                {
-                    sb.AppendFormat( "<li>{0} ({5}) [on {1} via <a href='{4}?ReservationId={2}' target='_blank'>'{3}'</a>]</li>",
-                        conflict.ResourceName,
-                        conflict.ReservationSchedule,
-                        conflict.ReservationId,
-                        conflict.ReservationName,
-                        detailPageRoute,
-                        conflict.ResourceQuantity
-                        );
-                }
-                return sb.ToString();
-            }
-            else
-            {
-                return null;
-            }
+            return FormatResourceConflicts( conflicts, detailPageRoute );
         }
 
         #endregion
@@ -921,28 +757,26 @@ namespace com.bemaservices.RoomManagement.Model
         #region Location Approval Methods
 
         /// <summary>
-        /// Gets the locations where the given person is in the location's approval group.
+        /// Gets location IDs in a person's approval groups for reservation approval queries.
         /// </summary>
         /// <param name="personId">The person identifier.</param>
-        /// <returns>IEnumerable&lt;Location&gt;.</returns>
+        /// <returns>The matching location identifiers.</returns>
         public IEnumerable<int> GetLocationIdsByApprovalGroupMembership( int personId )
         {
-            // select location where location.approvalgroup in (select group where group.groupmember contains person ) 
-            var rockContext = new RockContext();
-            var results = rockContext.Database.SqlQuery<int>(
-                $@"
-                Declare @PersonId int = {personId}
+            using ( var rockContext = new RockContext() )
+            {
+                return rockContext.Database.SqlQuery<int>(
+                @"
                 SELECT l.Id
                 FROM [Location] l
                 INNER JOIN [AttributeValue] av ON av.[EntityId] = l.[Id]
                 INNER JOIN [Attribute] a ON a.[Id] = av.[AttributeId] AND a.[Guid] = '96C07909-E34A-4379-854F-C05E79F772E4'
                 INNER JOIN [Group] g on g.Guid = Try_Cast(av.Value as uniqueidentifier) and g.IsActive = 1 and g.IsArchived = 0
                 INNER JOIN [GroupMember] gm ON gm.[GroupId] = g.[Id] and gm.IsArchived = 0 and gm.GroupMemberStatus = 1
-                Inner Join Person p on p.Id = gm.PersonId and p.Id = @PersonId
+                Inner Join Person p on p.Id = gm.PersonId and p.Id = @p0 and p.IsDeceased = 0
                 Group By l.Id
-                " ).ToList<int>();
-
-            return results;
+                ", personId ).ToList();
+            }
         }
 
         /// <summary>
@@ -986,26 +820,24 @@ namespace com.bemaservices.RoomManagement.Model
         #region Resource Approval Methods
 
         /// <summary>
-        /// Gets the resources where the given person is in the resources's approval group.
+        /// Gets resource IDs in a person's approval groups for reservation approval queries.
         /// </summary>
         /// <param name="personId">The person identifier.</param>
-        /// <returns>IEnumerable&lt;Resource&gt;.</returns>
+        /// <returns>IEnumerable&lt;int&gt;.</returns>
         public IEnumerable<int> GetResourceIdsByApprovalGroupMembership( int personId )
         {
-            //// select location where location.approvalgroup in (select group where group.groupmember contains person ) 
-            var rockContext = new RockContext();
-            var results = rockContext.Database.SqlQuery<int>(
-                $@"
-                Declare @PersonId int = {personId}
+            using ( var rockContext = new RockContext() )
+            {
+                return rockContext.Database.SqlQuery<int>(
+                @"
                 SELECT r.Id 
                 FROM [_com_bemaservices_RoomManagement_Resource] r
                 INNER JOIN [Group] g ON g.[Id] = r.[ApprovalGroupId] and g.IsActive = 1 and g.IsArchived = 0
                 INNER JOIN [GroupMember] gm ON gm.[GroupId] = g.[Id] and gm.IsArchived = 0 and gm.GroupMemberStatus = 1
-                Inner Join Person p on p.Id = gm.PersonId and p.Id = @PersonId
+                Inner Join Person p on p.Id = gm.PersonId and p.Id = @p0 and p.IsDeceased = 0
                 Group By r.Id
-                " ).ToList<int>();
-
-            return results;
+                ", personId ).ToList();
+            }
         }
 
         /// <summary>
@@ -1066,7 +898,7 @@ namespace com.bemaservices.RoomManagement.Model
         }
 
         /// <summary>
-        /// Updates the schedule with maximum end date.
+        /// Applies the reservation type's maximum duration to a schedule before the Create Reservation workflow action saves it.
         /// </summary>
         /// <param name="schedule">The schedule.</param>
         /// <param name="reservationType">Type of the reservation.</param>
@@ -1080,16 +912,17 @@ namespace com.bemaservices.RoomManagement.Model
             var maxDuration = reservationType.MaximumReservationDuration;
             if ( maxDuration.HasValue && maxDuration > 0 )
             {
-                var scheduledStartTimesOverMax = schedule.GetScheduledStartTimes( DateTime.Now.AddDays( maxDuration.Value ), DateTime.Now.AddDays( maxDuration.Value + 366 ) );
+                var currentDateTime = RockDateTime.Now;
+                var scheduledStartTimesOverMax = schedule.GetScheduledStartTimes( currentDateTime.AddDays( maxDuration.Value ), currentDateTime.AddDays( maxDuration.Value + 366 ) );
 
-                if ( ( maxDuration > 0 && scheduledStartTimesOverMax != null && scheduledStartTimesOverMax.Count() > 0 ) || schedule.EffectiveEndDate > DateTime.Now.AddDays( maxDuration.Value ) )
+                if ( ( maxDuration > 0 && scheduledStartTimesOverMax != null && scheduledStartTimesOverMax.Count() > 0 ) || schedule.EffectiveEndDate > currentDateTime.AddDays( maxDuration.Value ) )
                 {
                     var icalEvent = schedule.GetICalEvent();
 
                     var countRules = icalEvent.RecurrenceRules.Where( rule => rule.Count > 0 );
                     if ( countRules.Any() )
                     {
-                        var scheduledStartTimesWithinMax = schedule.GetScheduledStartTimes( DateTime.Now, DateTime.Now.AddDays( maxDuration.Value ) );
+                        var scheduledStartTimesWithinMax = schedule.GetScheduledStartTimes( currentDateTime, currentDateTime.AddDays( maxDuration.Value ) );
                         icalEvent.RecurrenceRules.FirstOrDefault().Count = scheduledStartTimesWithinMax.Count;
 
                         scheduleErrorMessage = "Reservations can only be submitted for " + maxDuration.ToString() + " days.  The recurrence has been adjusted accordingly.";
@@ -1097,7 +930,7 @@ namespace com.bemaservices.RoomManagement.Model
 
                     if ( !countRules.Any() && icalEvent.RecurrenceRules.Count > 0 )
                     {
-                        icalEvent.RecurrenceRules[0].Until = DateTime.Now.AddDays( maxDuration.Value );
+                        icalEvent.RecurrenceRules[0].Until = currentDateTime.AddDays( maxDuration.Value );
 
                         scheduleErrorMessage = "Reservations can only be submitted for " + maxDuration.ToString() + " days.  The recurrence has been adjusted accordingly.";
                     }
@@ -1119,10 +952,10 @@ namespace com.bemaservices.RoomManagement.Model
         }
 
         /// <summary>
-        /// Sets the first last occurrence date times.
+        /// Updates cached occurrence timestamps from a reservation schedule when saving reservations or populating occurrence dates.
         /// </summary>
         /// <param name="reservation">The reservation.</param>
-        /// <returns>Reservation.</returns>
+        /// <returns>The reservation with updated occurrence timestamps, or null when no reservation is supplied.</returns>
         public Reservation SetFirstLastOccurrenceDateTimes( Reservation reservation )
         {
 
@@ -1131,14 +964,15 @@ namespace com.bemaservices.RoomManagement.Model
 
             var maximumReservationDate = RockDateTime.Now.AddDays( reservation?.ReservationType?.DefaultReservationDuration ?? 7305 );
 
-            var calEvent = reservation.Schedule.GetICalEvent();
+            var calEvent = reservation?.Schedule?.GetICalEvent();
             if ( calEvent != null )
             {
                 var countRules = calEvent.RecurrenceRules.Where( rule => rule.Count > 0 );
 
-                DateTime dt1 = new DateTime();
+                // A recurrence rule without an end date leaves Until at the default DateTime value
+                DateTime unsetUntilDate = new DateTime();
 
-                if ( !countRules.Any() && calEvent.RecurrenceRules.Count > 0 && calEvent.RecurrenceRules[0].Until.Date == dt1 )
+                if ( !countRules.Any() && calEvent.RecurrenceRules.Count > 0 && calEvent.RecurrenceRules[0].Until.Date == unsetUntilDate )
                 {
                     calEvent.RecurrenceRules[0].Until = maximumReservationDate;
                     Ical.Net.Calendar calendar = new Calendar();
@@ -1158,23 +992,8 @@ namespace com.bemaservices.RoomManagement.Model
                     var firstReservationOccurrence = occurrences.First();
                     var lastReservationOccurrence = occurrences.Last();
 
-                    try
-                    {
-                        reservation.FirstOccurrenceStartDateTime = firstReservationOccurrence.StartDateTime.AddMinutes( -reservation.SetupTime ?? 0 );
-                    }
-                    catch
-                    {
-                        reservation.FirstOccurrenceStartDateTime = firstReservationOccurrence.StartDateTime;
-                    }
-
-                    try
-                    {
-                        reservation.LastOccurrenceEndDateTime = lastReservationOccurrence.EndDateTime.AddMinutes( reservation.CleanupTime ?? 0 );
-                    }
-                    catch
-                    {
-                        reservation.LastOccurrenceEndDateTime = lastReservationOccurrence.EndDateTime;
-                    }
+                    reservation.FirstOccurrenceStartDateTime = reservation.GetReservationStartDateTime( firstReservationOccurrence.StartDateTime );
+                    reservation.LastOccurrenceEndDateTime = reservation.GetReservationEndDateTime( lastReservationOccurrence.EndDateTime );
                 }
             }
 
@@ -1186,7 +1005,7 @@ namespace com.bemaservices.RoomManagement.Model
         #region GetReservationCalendarFeed
 
         /// <summary>
-        /// Creates the iCalendar.
+        /// Builds the reservation calendar feed from occurrences in the requested date range.
         /// </summary>
         /// <param name="reservationCalendarOptions">The reservation calendar options.</param>
         /// <returns>System.String.</returns>
@@ -1194,7 +1013,8 @@ namespace com.bemaservices.RoomManagement.Model
         {
             // Get a list of Rock Reservations that match the specified filter.
             var reservations = this.Queryable( reservationCalendarOptions )
-                .Where( r => r.Schedule.EffectiveStartDate <= reservationCalendarOptions.EndDate && reservationCalendarOptions.StartDate <= r.Schedule.EffectiveEndDate )
+                .Where( r => r.Schedule.EffectiveStartDate <= reservationCalendarOptions.EndDate &&
+                    ( !r.Schedule.EffectiveEndDate.HasValue || reservationCalendarOptions.StartDate <= r.Schedule.EffectiveEndDate ) )
                 .ToList();
 
             // Create the iCalendar.

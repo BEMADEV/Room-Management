@@ -46,11 +46,44 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
     [Category( "BEMA Services > Room Management" )]
     [Description( "Renders the approved reservations in Lava for the given locationId." )]
 
-    [CodeEditorField( "Lava Template", "Lava template to use to display the list of upcoming events.", CodeEditorMode.Lava, CodeEditorTheme.Rock, 400, true, @"{% include '~/Plugins/com_bemaservices/RoomManagement/Assets/Lava/ReservationKiosk.lava' %}", "", 1 )]
-    [BooleanField( "Enable Debug", "Display a list of merge fields available for lava.", false, "", 99 )]
+    [CodeEditorField( "Lava Template",
+        Key = AttributeKey.LavaTemplate,
+        Description = "Lava template to use to display the list of upcoming events.",
+        EditorMode = CodeEditorMode.Lava,
+        EditorHeight = 400,
+        IsRequired = true,
+        DefaultValue = @"{% include '~/Plugins/com_bemaservices/RoomManagement/Assets/Lava/ReservationKiosk.lava' %}",
+        Category = "",
+        Order = 1 )]
+    [BooleanField( "Enable Debug",
+        Key = AttributeKey.EnableDebug,
+        Description = "Display a list of merge fields available for lava.",
+        DefaultBooleanValue = false,
+        Order = 99 )]
 
     public partial class ReservationLavaKiosk : Rock.Web.UI.RockBlock
     {
+        #region Keys
+
+        /// <summary>
+        /// The block setting keys.
+        /// </summary>
+        private static class AttributeKey
+        {
+            public const string LavaTemplate = "LavaTemplate";
+            public const string EnableDebug = "EnableDebug";
+        }
+
+        /// <summary>
+        /// The page parameter keys.
+        /// </summary>
+        private static class PageParameterKey
+        {
+            public const string LocationId = "LocationId";
+        }
+
+        #endregion Keys
+
         #region Fields
 
         #endregion
@@ -100,7 +133,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             base.OnLoad( e );
 
             nbMessage.Visible = false;
-            var locationId = PageParameter( "LocationId" ).AsInteger();
+            var locationId = PageParameter( PageParameterKey.LocationId ).AsInteger();
 
             if ( locationId == 0 )
             {
@@ -146,7 +179,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
         protected void Block_BlockUpdated( object sender, EventArgs e )
         {
-            BindData( PageParameter( "LocationId" ).AsInteger() );
+            BindData( PageParameter( PageParameterKey.LocationId ).AsInteger() );
         }
 
         #endregion
@@ -179,7 +212,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 EventEndDateTime = r.EventEndDateTime,
                 ReservationStartDateTime = r.ReservationStartDateTime,
                 ReservationEndDateTime = r.ReservationEndDateTime,
-                EventDateTimeDescription = r.EventTimeDescription.Replace( "a", " AM" ).Replace( "p", " PM" ),
+                EventDateTimeDescription = FormatEventTime( r.EventStartDateTime, r.EventEndDateTime ),
                 ReservationDateTimeDescription = r.ReservationTimeDescription,
                 SetupPhotoId = r.SetupPhotoId,
                 Note = r.Note,
@@ -197,10 +230,10 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             mergeFields.Add( "ReservationSummaries", reservationSummaries );
 
 
-            lOutput.Text = GetAttributeValue( "LavaTemplate" ).ResolveMergeFields( mergeFields );
+            lOutput.Text = GetAttributeValue( AttributeKey.LavaTemplate ).ResolveMergeFields( mergeFields );
 
             // show debug info
-            if ( GetAttributeValue( "EnableDebug" ).AsBoolean() && IsUserAuthorized( Authorization.EDIT ) )
+            if ( GetAttributeValue( AttributeKey.EnableDebug ).AsBoolean() && IsUserAuthorized( Authorization.EDIT ) )
             {
                 lDebug.Visible = true;
                 lDebug.Text = mergeFields.lavaDebugInfo();
@@ -228,12 +261,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             reservationQueryOptions.LocationIds = new List<int> { locationId };
 
             // Filter by Approval
-            List<ReservationApprovalState> approvalValues = new List<ReservationApprovalState>();
-            approvalValues.Add( ReservationApprovalState.Approved );
-            if ( approvalValues.Any() )
-            {
-                reservationQueryOptions.ApprovalStates = approvalValues;
-            }
+            reservationQueryOptions.ApprovalStates = new List<ReservationApprovalState> { ReservationApprovalState.Approved };
 
             // Filter by Time
             var today = RockDateTime.Today;
@@ -244,6 +272,28 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
 
             var reservationSummaryList = qry.GetReservationSummaries( filterStartDateTime, filterEndDateTime, true );
             return reservationSummaryList;
+        }
+
+        /// <summary>
+        /// Formats an event's times for the kiosk with a spaced AM/PM ("09:00 AM - 10:30 AM"), adding the dates when the
+        /// event spans days, in the same layout as the shared time description. The kiosk used to get this by replacing every
+        /// "a" and "p" in that description, which breaks for any other text containing those letters.
+        /// </summary>
+        /// <param name="startDateTime">The event start.</param>
+        /// <param name="endDateTime">The event end.</param>
+        /// <returns>The formatted event times.</returns>
+        private static string FormatEventTime( DateTime startDateTime, DateTime endDateTime )
+        {
+            if ( startDateTime.Date == endDateTime.Date )
+            {
+                return string.Format( "{0} - {1}", startDateTime.ToString( "hh:mm tt" ), endDateTime.ToString( "hh:mm tt" ) );
+            }
+
+            return string.Format( "{0} {1} - {2} {3}",
+                startDateTime.ToString( "MM/dd/yy" ),
+                startDateTime.ToString( "hh:mm tt" ),
+                endDateTime.ToString( "MM/dd/yy" ),
+                endDateTime.ToString( "hh:mm tt" ) );
         }
 
         /// <summary>
@@ -282,7 +332,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         /// <param name="e">The <see cref="EventArgs" /> instance containing the event data.</param>
         protected void btnSubmit_Click( object sender, EventArgs e )
         {
-            BindData( PageParameter( "LocationId" ).AsInteger() );
+            BindData( PageParameter( PageParameterKey.LocationId ).AsInteger() );
         }
 
         #endregion

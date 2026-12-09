@@ -38,7 +38,7 @@ namespace com.bemaservices.RoomManagement.Model
     /// </summary>
     [Table( "_com_bemaservices_RoomManagement_Reservation" )]
     [DataContract]
-    public class Reservation : Rock.Data.Model<Reservation>, Rock.Data.IRockEntity
+    public partial class Reservation : Rock.Data.Model<Reservation>, Rock.Data.IRockEntity
     {
 
         #region Entity Properties
@@ -491,9 +491,10 @@ namespace com.bemaservices.RoomManagement.Model
         }
 
         /// <summary>
-        /// Gets the next start date time.
+        /// Gets when the reservation next starts, including setup time: the next event start after now, moved earlier by
+        /// the setup time.
         /// </summary>
-        /// <value>The next start date time.</value>
+        /// <value>The next reservation start, or <c>null</c> if there are no more occurrences.</value>
         [LavaVisibleAttribute]
         [NotMapped]
         public virtual DateTime? NextStartDateTime
@@ -507,7 +508,8 @@ namespace com.bemaservices.RoomManagement.Model
                 {
                     if ( startDate.HasValue )
                     {
-                        startDate = startDate.Value.AddMinutes( SetupTime ?? 0 );
+                        // The reservation starts setup time before the event, as everywhere else reservation times are worked out
+                        startDate = this.GetReservationStartDateTime( startDate.Value );
                     }
                 }
                 catch
@@ -655,7 +657,7 @@ namespace com.bemaservices.RoomManagement.Model
                     widthHeightParams += string.Format( "&maxheight={0}", maxHeight.Value );
                 }
 
-                virtualPath = string.Format( "~/GetImage.ashx?id={0}" + widthHeightParams, setupPhotoId );
+                virtualPath = string.Format( "~/GetFile.ashx?id={0}" + widthHeightParams, setupPhotoId );
             }
 
             if ( System.Web.HttpContext.Current == null )
@@ -716,7 +718,7 @@ namespace com.bemaservices.RoomManagement.Model
 
             if ( setupPhotoId.HasValue )
             {
-                photoUrl.AppendFormat( "GetImage.ashx?id={0}", setupPhotoId );
+                photoUrl.AppendFormat( "GetFile.ashx?id={0}", setupPhotoId );
                 if ( maxWidth.HasValue )
                 {
                     photoUrl.AppendFormat( "&maxwidth={0}", maxWidth.Value );
@@ -921,22 +923,6 @@ namespace com.bemaservices.RoomManagement.Model
             }
 
             return result;
-        }
-
-        /// <summary>
-        /// Creates a transaction to act a hook for workflow triggers before changes occur
-        /// </summary>
-        /// <param name="dbContext">The database context.</param>
-        /// <param name="entry">The entry.</param>
-        public override void PreSaveChanges( DbContext dbContext, System.Data.Entity.Infrastructure.DbEntityEntry entry )
-        {
-            if ( entry.State == System.Data.Entity.EntityState.Added || entry.State == System.Data.Entity.EntityState.Modified )
-            {
-                var transaction = new com.bemaservices.RoomManagement.Transactions.ReservationChangeTransaction( entry );
-                transaction.Enqueue();
-            }
-
-            base.PreSaveChanges( dbContext, entry );
         }
 
         /// <summary>

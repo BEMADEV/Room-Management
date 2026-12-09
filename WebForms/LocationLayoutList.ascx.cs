@@ -38,14 +38,39 @@ using com.bemaservices.RoomManagement.Web.UI.Controls;
 namespace RockWeb.Plugins.com_bemaservices.RoomManagement
 {
     /// <summary>
-    /// User control for managing note types
+    /// Lists, adds, edits and deletes the layouts of a location, shown on the location's page.
     /// </summary>
     [DisplayName( "Location Layout List" )]
     [Category( "BEMA Services > Room Management" )]
     [Description( "A list of layouts tied to a location" )]
-    [IntegerField( "Layout Image Height", "", true, 150 )]
+
+    [IntegerField( "Layout Image Height",
+        Key = AttributeKey.LayoutImageHeight,
+        IsRequired = true,
+        DefaultIntegerValue = 150,
+        Order = 0 )]
     public partial class LocationLayoutList : RockBlock, ISecondaryBlock
     {
+        #region Keys
+
+        /// <summary>
+        /// The block setting keys.
+        /// </summary>
+        private static class AttributeKey
+        {
+            public const string LayoutImageHeight = "LayoutImageHeight";
+        }
+
+        /// <summary>
+        /// The page parameter keys.
+        /// </summary>
+        private static class PageParameterKey
+        {
+            public const string LocationId = "LocationId";
+        }
+
+        #endregion Keys
+
         #region Properties
 
         /// <summary>
@@ -56,7 +81,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         {
             get
             {
-                return PageParameter( "LocationId" ).AsInteger();
+                return PageParameter( PageParameterKey.LocationId ).AsInteger();
             }
         }
 
@@ -73,7 +98,18 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             base.OnInit( e );
 
             rGrid.DataKeyNames = new string[] { "Id" };
-            rGrid.Actions.ShowAdd = true;
+
+            // Offer adding, editing and deleting only to people who may change this location's layouts
+            var canEdit = CanEditLayouts( LocationId );
+
+            // New layouts need a location to belong to
+            rGrid.Actions.ShowAdd = canEdit && LocationId != 0;
+            rGrid.RowClickEnabled = canEdit;
+            var deleteField = rGrid.ColumnsOfType<DeleteField>().FirstOrDefault();
+            if ( deleteField != null )
+            {
+                deleteField.Visible = canEdit;
+            }
 
             rGrid.Actions.AddClick += rGrid_Add;
             rGrid.GridRebind += rGrid_GridRebind;
@@ -128,7 +164,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 var locationLayoutService = new LocationLayoutService( rockContext );
                 var reservationLocationService = new ReservationLocationService( rockContext );
                 var locationLayout = locationLayoutService.Get( e.RowKeyId );
-                if ( locationLayout != null )
+
+                // Check the layout's own location, so a crafted row key can't delete another location's layout
+                if ( locationLayout != null && CanEditLayouts( locationLayout.LocationId ) )
                 {
                     var reservationLocations = reservationLocationService.Queryable().Where( rl => rl.LocationLayoutId == locationLayout.Id ).ToList();
                     foreach(var reservationLocation in reservationLocations )
@@ -189,14 +227,26 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 layout = locationLayoutService.Get( layoutId );
             }
 
+            // Check the location being saved to: the existing layout's own location, or this page's location for a new one
+            if ( !CanEditLayouts( layout != null ? layout.LocationId : LocationId ) )
+            {
+                hfIdValue.Value = string.Empty;
+                modalDetails.Hide();
+                return;
+            }
+
             if ( layout == null )
             {
-                layout = new LocationLayout();
-                if ( LocationId != 0 )
+                // A layout must belong to a location; without one on the page the save would fail on the required LocationId
+                if ( LocationId == 0 )
                 {
-                    layout.LocationId = LocationId;
+                    hfIdValue.Value = string.Empty;
+                    modalDetails.Hide();
+                    return;
                 }
 
+                layout = new LocationLayout();
+                layout.LocationId = LocationId;
                 locationLayoutService.Add( layout );
             }
 
@@ -278,14 +328,15 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         private void BindGrid()
         {
             List<LocationLayout> layoutList = GetLayouts();
-            string photoFormat = "<img src=\"/GetImage.ashx?id={0}\" height=\"{1}\"></img>";
+            // Resolve the handler path so photos still load when Rock isn't at the site root
+            string photoFormat = "<img src=\"" + ResolveRockUrl( "~/GetFile.ashx" ) + "?id={0}\" height=\"{1}\"></img>";
 
             rGrid.DataSource = layoutList.Select( l => new
             {
                 Id = l.Id,
                 Name = l.Name,
                 Description = l.Description,
-                LayoutPhoto = l.LayoutPhotoId != null ? string.Format( photoFormat, l.LayoutPhotoId, GetAttributeValue( "LayoutImageHeight" ) ) : "",
+                LayoutPhoto = l.LayoutPhotoId != null ? string.Format( photoFormat, l.LayoutPhotoId, GetAttributeValue( AttributeKey.LayoutImageHeight ) ) : "",
                 IsActive = l.IsActive,
                 IsDefault = l.IsDefault
             } )
@@ -312,6 +363,24 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         }
 
         /// <summary>
+        /// Determines whether the current person may add, edit or delete layouts on a location: they need Edit on this
+        /// block or Edit on the location itself. The grid uses this to show its add, row-click and delete controls, and
+        /// the edit, delete and save handlers check it again on the server against the layout's own location.
+        /// </summary>
+        /// <param name="locationId">The location the layouts belong to.</param>
+        /// <returns><c>true</c> if the current person may change the location's layouts; otherwise, <c>false</c>.</returns>
+        private bool CanEditLayouts( int locationId )
+        {
+            if ( UserCanEdit )
+            {
+                return true;
+            }
+
+            var location = new LocationService( new RockContext() ).Get( locationId );
+            return location != null && location.IsAuthorized( Authorization.EDIT, CurrentPerson );
+        }
+
+        /// <summary>
         /// Shows the edit.
         /// </summary>
         /// <param name="layoutId">The layout identifier.</param>
@@ -326,6 +395,12 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             {
                 layout = new LocationLayout();
                 layout.IsActive = true;
+            }
+
+            // Hidden add buttons and disabled row clicks don't stop a crafted postback, so check before opening the editor
+            if ( layout == null || !CanEditLayouts( layoutId.HasValue ? layout.LocationId : LocationId ) )
+            {
+                return;
             }
 
             tbName.Text = layout.Name;

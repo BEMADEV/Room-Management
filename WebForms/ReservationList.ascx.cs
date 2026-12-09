@@ -40,10 +40,31 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
     [Category( "BEMA Services > Room Management" )]
     [Description( "Block for viewing a list of reservations." )]
 
-    [LinkedPage( "Detail Page" )]
-    [TextField( "Related Entity Query String Parameter", "The query string parameter that holds id to the related entity.", false )]
+    [LinkedPage( "Detail Page",
+        Key = AttributeKey.DetailPage,
+        IsRequired = true,
+        Order = 0 )]
+
+    [TextField( "Related Entity Query String Parameter",
+        Key = AttributeKey.RelatedEntityQueryStringParameter,
+        Description = "The query string parameter that holds id to the related entity.",
+        IsRequired = false,
+        Order = 0 )]
     public partial class ReservationList : Rock.Web.UI.RockBlock, IPostBackEventHandler
     {
+        #region Keys
+
+        /// <summary>
+        /// The block setting keys.
+        /// </summary>
+        private static class AttributeKey
+        {
+            public const string DetailPage = "DetailPage";
+            public const string RelatedEntityQueryStringParameter = "RelatedEntityQueryStringParameter";
+        }
+
+        #endregion Keys
+
         #region Fields
 
         private RockDropDownList _ddlAction;
@@ -138,6 +159,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             if ( selectedIds.Any() )
             {
                 var selectedReservations = new ReservationService( new RockContext() ).Queryable()
+                    .AsNoTracking()
+                    .Include( r => r.AdministrativeContactPersonAlias )
+                    .Include( r => r.EventContactPersonAlias )
                     .Where( r => selectedIds.Contains( r.Id ) )
                     .ToList();
 
@@ -163,7 +187,7 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
         {
             var parms = new Dictionary<string, string>();
             parms.Add( "ReservationId", e.RowKeyValue.ToString() );
-            NavigateToLinkedPage( "DetailPage", parms );
+            NavigateToLinkedPage( AttributeKey.DetailPage, parms );
         }
 
         /// <summary>
@@ -370,11 +394,6 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             BindFilter();
         }
 
-        protected void _ddlCommunicate_SelectedIndexChanged( object sender, EventArgs e )
-        {
-            throw new NotImplementedException();
-        }
-
         /// <summary>
         /// Handles the BlockUpdated event of the control.
         /// </summary>
@@ -559,32 +578,44 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
             reservationQueryOptions.ReservationTypeIds = cblReservationType.Items.OfType<System.Web.UI.WebControls.ListItem>().Where( l => l.Selected ).Select( a => a.Value.AsInteger() ).ToList();
             reservationQueryOptions.ResourceIds = rpResource.SelectedValuesAsInt().ToList();
 
-            var locationIdList = lipLocation.SelectedValuesAsInt().ToList();
-            foreach ( var rootLocationId in lipLocation.SelectedValuesAsInt().ToList() )
+            var selectedLocationIds = lipLocation.SelectedValuesAsInt().ToList();
+            var locationIdList = selectedLocationIds.ToList();
+            foreach ( var rootLocationId in selectedLocationIds )
             {
                 locationIdList.AddRange( locationService.GetAllDescendentIds( rootLocationId ) );
                 locationIdList.AddRange( locationService.GetAllAncestorIds( rootLocationId ) );
             }
-            reservationQueryOptions.LocationIds = locationIdList;
+            reservationQueryOptions.LocationIds = locationIdList.Distinct().ToList();
 
             reservationQueryOptions.CampusIds = cpCampuses.SelectedCampusIds;
 
             var qry = reservationService.Queryable( reservationQueryOptions );
 
             // Get the related entity query string parameter if it was configured
-            var relatedEntity = GetAttributeValue( "RelatedEntityQueryStringParameter" );
+            var relatedEntity = GetAttributeValue( AttributeKey.RelatedEntityQueryStringParameter );
             int? entityId = null;
             if ( !string.IsNullOrWhiteSpace( relatedEntity ) )
             {
                 entityId = PageParameter( relatedEntity ).AsIntegerOrNull();
 
-                if ( entityId != null && RelatedEntities.EventItemOccurrenceId.ToString() == relatedEntity )
+                if ( entityId == null )
                 {
-                    qry = qry.Where( r => r.ReservationLinkages.Any( rl => rl.EventItemOccurrenceId == entityId ) );
+                    string entityIdKey = PageParameter( relatedEntity );
+                    entityId = new EventItemOccurrenceService( rockContext ).Get( entityIdKey )?.Id;
+                }
+
+                // Tell an unsupported setting apart from a supported one whose value is missing from the URL
+                if ( RelatedEntities.EventItemOccurrenceId.ToString() != relatedEntity )
+                {
+                    ShowMessage( string.Format( "Unsupported Related Entity QueryString Parameter '{0}'", relatedEntity ) );
+                }
+                else if ( entityId == null )
+                {
+                    ShowMessage( string.Format( "No event occurrence was found for the '{0}' query string parameter.", relatedEntity ) );
                 }
                 else
                 {
-                    ShowMessage( string.Format( "Unsupported Related Entity QueryString Parameter '{0}'", relatedEntity ) );
+                    qry = qry.Where( r => r.ReservationLinkages.Any( rl => rl.EventItemOccurrenceId == entityId ) );
                 }
             }
 
@@ -681,6 +712,36 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 recipients.AddRange( reservations.Where( r => r.EventContactPersonAliasId != null ).Select( r => r.EventContactPersonAlias.PersonId ) );
             }
 
+            var reservationsByPersonId = new Dictionary<int, List<Reservation>>();
+
+            if ( recipientType == GridAction.EmailAdminContacts || recipientType == GridAction.EmailAdminAndEventContacts )
+            {
+                foreach ( var reservation in reservations.Where( r => r.AdministrativeContactPersonAliasId.HasValue ) )
+                {
+                    var personId = reservation.AdministrativeContactPersonAlias.PersonId;
+                    if ( !reservationsByPersonId.ContainsKey( personId ) )
+                    {
+                        reservationsByPersonId[personId] = new List<Reservation>();
+                    }
+
+                    reservationsByPersonId[personId].Add( reservation );
+                }
+            }
+
+            if ( recipientType == GridAction.EmailEventContacts || recipientType == GridAction.EmailAdminAndEventContacts )
+            {
+                foreach ( var reservation in reservations.Where( r => r.EventContactPersonAliasId.HasValue ) )
+                {
+                    var personId = reservation.EventContactPersonAlias.PersonId;
+                    if ( !reservationsByPersonId.ContainsKey( personId ) )
+                    {
+                        reservationsByPersonId[personId] = new List<Reservation>();
+                    }
+
+                    reservationsByPersonId[personId].Add( reservation );
+                }
+            }
+
             using ( var rockContext = new RockContext() )
             using ( var communicationRecipientRockContext = new RockContext() )
             {
@@ -745,19 +806,9 @@ namespace RockWeb.Plugins.com_bemaservices.RoomManagement
                 var communicationRecipientList = distinctPrimaryAliases
                     .Select( alias =>
                     {
-                        var personalReservations = new List<Reservation>();
-                        foreach ( var recipient in recipients.Where( p => p == alias.PersonId ) )
-                        {
-                            if ( recipientType == GridAction.EmailAdminContacts || recipientType == GridAction.EmailAdminAndEventContacts )
-                            {
-                                personalReservations.AddRange( reservations.Where( r => r.AdministrativeContactPersonAlias.PersonId == recipient ) );
-                            }
-
-                            if ( recipientType == GridAction.EmailEventContacts || recipientType == GridAction.EmailAdminAndEventContacts )
-                            {
-                                personalReservations.AddRange( reservations.Where( r => r.EventContactPersonAlias.PersonId == recipient ) );
-                            }
-                        }
+                        var personalReservations = reservationsByPersonId.ContainsKey( alias.PersonId )
+                            ? reservationsByPersonId[alias.PersonId].DistinctBy( r => r.Id ).ToList()
+                            : new List<Reservation>();
 
                         return new CommunicationRecipient
                         {

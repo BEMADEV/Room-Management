@@ -30,6 +30,7 @@ namespace com.bemaservices.RoomManagement.Model
     /// </summary>
     [Table( "_com_bemaservices_RoomManagement_ReservationLinkage" )]
     [DataContract]
+    [Rock.SystemGuid.EntityTypeGuid( com.bemaservices.RoomManagement.SystemGuid.EntityType.RESERVATION_LINKAGE )]
     public class ReservationLinkage : Rock.Data.Model<ReservationLinkage>, Rock.Data.IRockEntity
     {
         #region Entity Properties

@@ -8,6 +8,7 @@ using Microsoft.Owin;
 using Rock.Data;
 using Rock.Model;
 using Rock;
+using Rock.Web.Cache;
 using static System.Net.Mime.MediaTypeNames;
 using System.Globalization;
 using System.Net;
@@ -53,7 +54,7 @@ namespace com.bemaservices.RoomManagement.Webhooks
                 var reservationService = new ReservationService( rockContext );
                 var icalendarString = reservationService.CreateICalendar( reservationCalendarOptions );
 
-                context.Response.Headers.Add( "content-disposition", new[] { string.Format( "attachment; filename={0}_ical.ics", RockDateTime.Now.ToString( "yyyy-MM-dd_hhmmss" ) ) } );
+                context.Response.Headers.Add( "content-disposition", new[] { string.Format( "attachment; filename={0}_ical.ics", RockDateTime.Now.ToString( "yyyy-MM-dd_HHmmss" ) ) } );
                 context.Response.ContentType = "text/calendar";
                 context.Response.StatusCode = (int)HttpStatusCode.OK;
                 await context.Response.WriteAsync( icalendarString );
@@ -65,18 +66,36 @@ namespace com.bemaservices.RoomManagement.Webhooks
             }
         }
 
+        /// <summary>
+        /// Responds 403 Forbidden: the caller may not view the requested reservation data.
+        /// </summary>
+        /// <param name="context">The OWIN request context.</param>
         private void SendNotAuthorized( IOwinContext context )
         {
             context.Response.StatusCode = ( int ) HttpStatusCode.Forbidden;
-            context.Response.ReasonPhrase = "Not authorized to view reservation type.";
+            context.Response.ReasonPhrase = "Not authorized to view requested reservation data.";
         }
 
-        private void SendBadRequest( IOwinContext context, string addlInfo = "" )
+        /// <summary>
+        /// Responds 400 Bad Request, adding any detail about what was wrong to the reason phrase.
+        /// </summary>
+        /// <param name="context">The OWIN request context.</param>
+        /// <param name="additionalInfo">Extra detail about what was wrong, if any.</param>
+        private void SendBadRequest( IOwinContext context, string additionalInfo = "" )
         {
             context.Response.StatusCode = ( int ) HttpStatusCode.BadRequest;
-            context.Response.ReasonPhrase = "Request is invalid or malformed. " + addlInfo;
+            context.Response.ReasonPhrase = "Request is invalid or malformed. " + additionalInfo;
         }
 
+        /// <summary>
+        /// Restricts the calendar feed to reservation types and data views the caller may use. A data view
+        /// must also be a Reservation data view, since its ids are used as reservation ids. Person filters given
+        /// by Id are limited to the caller themselves or an administrator; see <see cref="TryGetPersonFilter" />.
+        /// </summary>
+        /// <param name="context">The OWIN request context.</param>
+        /// <param name="reservationCalendarOptions">The requested calendar filters.</param>
+        /// <returns><c>true</c> when the caller may continue; otherwise, sends a forbidden response, or a bad
+        /// request response for a data view of another entity type.</returns>
         private bool ValidateSecurity( IOwinContext context, ReservationCalendarOptions reservationCalendarOptions )
         {
             RockContext rockContext = new RockContext();
@@ -91,26 +110,111 @@ namespace com.bemaservices.RoomManagement.Webhooks
             UserLogin currentUser = new UserLoginService( rockContext ).GetByUserName( UserLogin.GetCurrentUserName() );
             Person currentPerson = currentUser != null ? currentUser.Person : null;
 
-            var authorizedReservationTypeIds = new List<int>();
-            foreach ( var reservationType in potentialReservationTypeQry )
+            if ( reservationCalendarOptions.DataViewId.HasValue )
             {
-                if ( reservationType.IsAuthorized( Rock.Security.Authorization.VIEW, currentPerson ) )
+                var dataView = DataViewCache.Get( reservationCalendarOptions.DataViewId.Value );
+                if ( dataView == null || !dataView.IsAuthorized( Rock.Security.Authorization.VIEW, currentPerson ) )
                 {
-                    authorizedReservationTypeIds.Add( reservationType.Id );
+                    SendNotAuthorized( context );
+                    return false;
+                }
+
+                // Only a Reservation data view can filter the feed; any other type's ids aren't reservation ids
+                if ( dataView.EntityTypeId != EntityTypeCache.GetId<Reservation>() )
+                {
+                    SendBadRequest( context, "The data view must be a Reservation data view." );
+                    return false;
                 }
             }
 
-            reservationCalendarOptions.ReservationTypeIds = authorizedReservationTypeIds;
+            var authorizedReservationTypes = potentialReservationTypeQry
+                .ToList()
+                .Where( rt => rt.IsAuthorized( Rock.Security.Authorization.VIEW, currentPerson ) )
+                .ToList();
 
-            if ( reservationCalendarOptions.ReservationTypeIds.Any() )
+            reservationCalendarOptions.ReservationTypeIds = authorizedReservationTypes.Select( rt => rt.Id ).ToList();
+
+            if ( !reservationCalendarOptions.ReservationTypeIds.Any() )
+            {
+                SendNotAuthorized( context );
+                return false;
+            }
+
+            // The older *personid filters use a guessable person Id, so only the logged-in person themselves, or someone
+            // who can administrate every reservation type in the feed, may use them. The *personguid filters are open to
+            // anyone, since calendar apps subscribe without logging in.
+            var query = context.Request.Query;
+            var personIdsFromIdParameters = PersonFilterPrefixes
+                .Where( prefix => string.IsNullOrWhiteSpace( query.Get( prefix + "guid" ) ) )
+                .Select( prefix => query.Get( prefix + "id" ).AsIntegerOrNull() )
+                .Where( id => id.HasValue )
+                .Select( id => id.Value )
+                .Distinct()
+                .ToList();
+
+            if ( personIdsFromIdParameters.Any() )
+            {
+                var isSelf = currentPerson != null && personIdsFromIdParameters.All( id => id == currentPerson.Id );
+                var isAdmin = currentPerson != null && authorizedReservationTypes.All( rt => rt.IsAuthorized( Rock.Security.Authorization.ADMINISTRATE, currentPerson ) );
+                if ( !isSelf && !isAdmin )
+                {
+                    SendNotAuthorized( context );
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// The person filter parameters, without their "id" or "guid" suffix (for example "creatorperson" for
+        /// creatorpersonid and creatorpersonguid).
+        /// </summary>
+        private static readonly string[] PersonFilterPrefixes =
+        {
+            "approvalsbyperson",
+            "reservationsbyperson",
+            "creatorperson",
+            "eventcontactperson",
+            "administrativecontactperson"
+        };
+
+        /// <summary>
+        /// Reads one person filter from its Guid parameter (for example creatorpersonguid) or, failing that, its older Id
+        /// parameter (creatorpersonid). The Guid is preferred because it can't be guessed, so feeds that use it can be shared
+        /// with calendar apps that subscribe without logging in.
+        /// </summary>
+        /// <param name="query">The request's query string.</param>
+        /// <param name="personService">The person service used to look up the Guid.</param>
+        /// <param name="parameterPrefix">The parameter name without its "id" or "guid" suffix.</param>
+        /// <param name="personId">The person identifier to filter by, or <c>null</c> if neither parameter was given.</param>
+        /// <returns><c>false</c> if a Guid was given that doesn't match a person; otherwise, <c>true</c>.</returns>
+        private static bool TryGetPersonFilter( IReadableStringCollection query, PersonService personService, string parameterPrefix, out int? personId )
+        {
+            personId = query.Get( parameterPrefix + "id" ).AsIntegerOrNull();
+
+            var personGuidValue = query.Get( parameterPrefix + "guid" );
+            if ( string.IsNullOrWhiteSpace( personGuidValue ) )
             {
                 return true;
             }
 
-            SendNotAuthorized( context );
-            return false;
+            var personGuid = personGuidValue.AsGuidOrNull();
+            var person = personGuid.HasValue ? personService.Get( personGuid.Value ) : null;
+            if ( person == null )
+            {
+                return false;
+            }
+
+            personId = person.Id;
+            return true;
         }
 
+        /// <summary>
+        /// Reads calendar-feed filters from the request and supplies default dates in Rock's local time zone.
+        /// </summary>
+        /// <param name="context">The OWIN request context.</param>
+        /// <returns>The calendar-feed filter options used by the request handler.</returns>
         private ReservationCalendarOptions ValidateRequestData( IOwinContext context )
         {
             var query = context.Request.Query;
@@ -118,11 +222,45 @@ namespace com.bemaservices.RoomManagement.Webhooks
 
             reservationCalendarOptions.Name = query.Get( "name" ) ?? string.Empty;
 
-            reservationCalendarOptions.ApprovalsByPersonId = query.Get( "approvalsbypersonid" ).AsIntegerOrNull();
-            reservationCalendarOptions.ReservationsByPersonId = query.Get( "reservationsbypersonid" ).AsIntegerOrNull();
-            reservationCalendarOptions.CreatorPersonId = query.Get( "creatorpersonid" ).AsIntegerOrNull();
-            reservationCalendarOptions.EventContactPersonId = query.Get( "eventcontactpersonid" ).AsIntegerOrNull();
-            reservationCalendarOptions.AdministrativeContactPersonId = query.Get( "administrativecontactpersonid" ).AsIntegerOrNull();
+            // Person filters: a *personguid parameter wins over its older *personid parameter. An unknown Guid is a bad
+            // request rather than an ignored filter, which would widen the feed. ValidateSecurity limits the Id parameters.
+            var personService = new PersonService( new RockContext() );
+            int? personId;
+
+            if ( !TryGetPersonFilter( query, personService, "approvalsbyperson", out personId ) )
+            {
+                return null;
+            }
+
+            reservationCalendarOptions.ApprovalsByPersonId = personId;
+
+            if ( !TryGetPersonFilter( query, personService, "reservationsbyperson", out personId ) )
+            {
+                return null;
+            }
+
+            reservationCalendarOptions.ReservationsByPersonId = personId;
+
+            if ( !TryGetPersonFilter( query, personService, "creatorperson", out personId ) )
+            {
+                return null;
+            }
+
+            reservationCalendarOptions.CreatorPersonId = personId;
+
+            if ( !TryGetPersonFilter( query, personService, "eventcontactperson", out personId ) )
+            {
+                return null;
+            }
+
+            reservationCalendarOptions.EventContactPersonId = personId;
+
+            if ( !TryGetPersonFilter( query, personService, "administrativecontactperson", out personId ) )
+            {
+                return null;
+            }
+
+            reservationCalendarOptions.AdministrativeContactPersonId = personId;
             reservationCalendarOptions.DataViewId = query.Get( "dataviewid" ).AsIntegerOrNull();
 
             reservationCalendarOptions.ReservationTypeIds = ( query.Get( "reservationtypeids" ) ?? string.Empty ).SplitDelimitedValues().AsIntegerList();
@@ -137,16 +275,11 @@ namespace com.bemaservices.RoomManagement.Webhooks
             var approvalStates = ( query.Get( "approvalstates" ) ?? string.Empty ).SplitDelimitedValues().AsEnumList<ReservationApprovalState>();
             if ( !approvalStates.Any() )
             {
-                approvalStates = new List<ReservationApprovalState> {
-                    ReservationApprovalState.Approved,
-                    ReservationApprovalState.PendingInitialApproval,
-                    ReservationApprovalState.PendingSpecialApproval,
-                    ReservationApprovalState.PendingFinalApproval,
-                    ReservationApprovalState.ChangesNeeded
-                };
+                approvalStates = ReservationApprovalStateSets.GetActiveStates();
             }
             reservationCalendarOptions.ApprovalStates = approvalStates;
 
+            var currentDateTime = RockDateTime.Now;
             string startDate = query.Get( "startdate" );
             if ( !string.IsNullOrWhiteSpace( startDate ) )
             {
@@ -154,7 +287,7 @@ namespace com.bemaservices.RoomManagement.Webhooks
             }
             else
             {
-                reservationCalendarOptions.StartDate = DateTime.Now.AddMonths( -3 ).Date;
+                reservationCalendarOptions.StartDate = currentDateTime.AddMonths( -3 ).Date;
             }
 
             string endDate = query.Get( "enddate" );
@@ -164,7 +297,7 @@ namespace com.bemaservices.RoomManagement.Webhooks
             }
             else
             {
-                reservationCalendarOptions.EndDate = DateTime.Now.AddMonths( 12 ).Date;
+                reservationCalendarOptions.EndDate = currentDateTime.AddMonths( 12 ).Date;
             }
 
             return reservationCalendarOptions;
